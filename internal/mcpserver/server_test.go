@@ -271,8 +271,9 @@ func TestMCPServerCoreFlowSafetyLoopAndHalt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("desktop_action blocked key: %v", err)
 	}
-	if decodeTextPayload(t, blockRes)["status"] != "blocked" {
-		t.Fatalf("expected alt+f4 blocked, got %v", decodeTextPayload(t, blockRes))
+	blockPayload := decodeTextPayload(t, blockRes)
+	if blockPayload["status"] != "blocked" || blockPayload["hint"] == "" {
+		t.Fatalf("expected alt+f4 blocked with hint, got %v", blockPayload)
 	}
 
 	// 5. Danger zone click requires confirmation, then succeeds when confirmed.
@@ -454,5 +455,37 @@ func TestMCPServerValidationAndTempDirCleanup(t *testing.T) {
 	cleanup() // closes server and removes session tempDir
 	if _, err := os.Stat(fp); !os.IsNotExist(err) {
 		t.Fatalf("expected temp frame file %q to be removed on Server.Close(), got err=%v", fp, err)
+	}
+}
+
+func TestMCPServerCropClampsEdgeOvershoot(t *testing.T) {
+	desk := &fakeDesktop{
+		mon:     x11.Monitor{Name: "eDP-1", Width: 1000, Height: 1000, Primary: true},
+		frame:   solidRGBA(200, 200, color.RGBA{30, 60, 90, 255}),
+		win:     x11.WindowInfo{ID: 1, Title: "App"},
+		cursorX: 500,
+		cursorY: 500,
+	}
+	fi := &fakeInput{}
+	srv, err := New(DefaultConfig(), Dependencies{Env: desk, Backend: fi, Text: fi, Waiter: fastMCPWaiter()})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cs, cleanup := connectTestSession(t, srv)
+	defer cleanup()
+
+	// crop_x=800, crop_w=250 overshoots 1000 -> should clamp cleanly to [800..1000].
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "desktop_state",
+		Arguments: map[string]any{
+			"crop_x": 800, "crop_y": 850, "crop_w": 250, "crop_h": 250,
+		},
+	})
+	if err != nil {
+		t.Fatalf("desktop_state edge crop failed: %v", err)
+	}
+	vb := decodeTextPayload(t, res)["screenshot"].(map[string]any)["view_bounds"].(map[string]any)
+	if vb["x_min"].(float64) != 800 || vb["x_max"].(float64) != 1000 || vb["y_min"].(float64) != 850 || vb["y_max"].(float64) != 1000 {
+		t.Fatalf("expected clamped view_bounds [800..1000, 850..1000], got %v", vb)
 	}
 }

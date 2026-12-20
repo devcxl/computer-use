@@ -281,7 +281,7 @@ func cmdSmoke(args []string) error {
 		Backend: backend,
 		Text:    input.NewClipboardTextInjector(backend, input.NewXselClipboardForDisplay(*display)),
 		Vision:  scripted,
-		Safety:  runtime.NewSafetyGate(runtime.DefaultSafetyConfig(), os.Stdin, os.Stderr),
+		Safety:  runtime.NewSafetyGate(buildSafetyConfig(*hotkey, false), os.Stdin, os.Stderr),
 		Waiter:  runtime.NewWaiter(runtime.DefaultWaitConfig()),
 		Logger:  slog.Default(),
 	}
@@ -359,8 +359,7 @@ func cmdRun(args []string) error {
 	backend := x11.NewXTestBackend(conn)
 	defer backend.Close()
 
-	safetyCfg := runtime.DefaultSafetyConfig()
-	safetyCfg.AutoDenyHigh = *autoDenyHigh
+	safetyCfg := buildSafetyConfig(*hotkey, *autoDenyHigh)
 
 	runCfg := runtime.DefaultRunnerConfig()
 	runCfg.MaxSteps = *maxSteps
@@ -422,8 +421,7 @@ func cmdMCP(args []string) error {
 	backend := x11.NewXTestBackend(conn)
 	defer backend.Close()
 
-	safetyCfg := runtime.DefaultSafetyConfig()
-	safetyCfg.AutoDenyHigh = *autoDenyHigh
+	safetyCfg := buildSafetyConfig(*hotkey, *autoDenyHigh)
 
 	srv, err := mcpserver.New(mcpserver.Config{
 		CoordScale:   action.CoordScale(*coordScale),
@@ -472,6 +470,16 @@ func cmdMCP(args []string) error {
 	)
 
 	return srv.MCP().Run(baseCtx, &mcp.StdioTransport{})
+}
+
+func buildSafetyConfig(hotkey string, autoDenyHigh bool) runtime.SafetyConfig {
+	cfg := runtime.DefaultSafetyConfig()
+	cfg.AutoDenyHigh = autoDenyHigh
+	if strings.TrimSpace(hotkey) != "" {
+		// Prevent the agent from self-triggering the emergency stop hotkey.
+		cfg.BlockedCombos = append(cfg.BlockedCombos, hotkey)
+	}
+	return cfg
 }
 
 func withDisplayEnv(env []string, display string) []string {

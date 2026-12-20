@@ -493,6 +493,7 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 		payload := actionPayload{
 			Status:       "blocked",
 			Reason:       gate.Reason,
+			Hint:         "This action is permanently blocked by safety policy. Do not retry it; choose a safe alternative or inform the user.",
 			CoordScale:   string(s.cfg.CoordScale),
 			Cursor:       cur,
 			ActiveWindow: win,
@@ -505,6 +506,7 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 			payload := actionPayload{
 				Status:       "blocked",
 				Reason:       "danger zone action auto-denied by server policy: " + gate.Reason,
+				Hint:         "Danger-zone actions are disabled in this session. Choose an alternative outside the danger zone or inform the user.",
 				CoordScale:   string(s.cfg.CoordScale),
 				Cursor:       cur,
 				ActiveWindow: win,
@@ -706,6 +708,7 @@ func (s *Server) prepareScreenshot(
 		if *cropW <= 0 || *cropH <= 0 {
 			return nil, nil, fmt.Errorf("crop_w and crop_h must be positive")
 		}
+		fullXMin, fullYMin, fullXMax, fullYMax := xMin, yMin, xMax, yMax
 		nx0, ny0, err := s.toNormalized(*cropX, *cropY, encW, encH)
 		if err != nil {
 			return nil, nil, err
@@ -714,16 +717,35 @@ func (s *Server) prepareScreenshot(
 		if err != nil {
 			return nil, nil, err
 		}
+		// Clamp slight edge overshoot (e.g. crop_x=800, crop_w=250 -> right edge 1000) cleanly.
+		cXMin, cYMin := *cropX, *cropY
+		cXMax, cYMax := *cropX+*cropW, *cropY+*cropH
+		if nx0 < 0 {
+			nx0 = 0
+			cXMin = fullXMin
+		}
+		if ny0 < 0 {
+			ny0 = 0
+			cYMin = fullYMin
+		}
+		if nx1 > 1 {
+			nx1 = 1
+			cXMax = fullXMax
+		}
+		if ny1 > 1 {
+			ny1 = 1
+			cYMax = fullYMax
+		}
 		sub, err := x11.CropNormalized(frame, nx0, ny0, nx1, ny1)
 		if err != nil {
 			return nil, nil, err
 		}
 		workFrame = sub
 		cropped = true
-		xMin = *cropX
-		yMin = *cropY
-		xMax = *cropX + *cropW
-		yMax = *cropY + *cropH
+		xMin = cXMin
+		yMin = cYMin
+		xMax = cXMax
+		yMax = cYMax
 	}
 
 	var scaled *image.RGBA

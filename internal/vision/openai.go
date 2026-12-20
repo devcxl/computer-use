@@ -145,8 +145,8 @@ func (c *OpenAIClient) NextAction(ctx context.Context, req DecisionRequest) (Dec
 		},
 	)
 	raw2, usage2, err2 := c.callWithRetry(ctx, repairMsgs)
-	if err2 != nil && ctx.Err() != nil {
-		// Never swallow cancellation or emergency stop during JSON repair.
+	if err2 != nil {
+		// Propagate cancellation, emergency stop, and API/network errors during JSON repair.
 		return DecisionResponse{}, err2
 	}
 	totalUsage := Usage{
@@ -154,18 +154,16 @@ func (c *OpenAIClient) NextAction(ctx context.Context, req DecisionRequest) (Dec
 		CompletionTokens: usage.CompletionTokens + usage2.CompletionTokens,
 		TotalTokens:      usage.TotalTokens + usage2.TotalTokens,
 	}
-	if err2 == nil {
-		if act2, errParse2 := action.ParseJSON(raw2, c.cfg.CoordScale, req.ImageWidth, req.ImageHeight); errParse2 == nil {
-			return DecisionResponse{
-				Action:    act2,
-				RawText:   raw2,
-				Usage:     totalUsage,
-				LatencyMs: time.Since(start).Milliseconds(),
-			}, nil
-		} else {
-			parseErr = errParse2
-			raw = raw2
-		}
+	if act2, errParse2 := action.ParseJSON(raw2, c.cfg.CoordScale, req.ImageWidth, req.ImageHeight); errParse2 == nil {
+		return DecisionResponse{
+			Action:    act2,
+			RawText:   raw2,
+			Usage:     totalUsage,
+			LatencyMs: time.Since(start).Milliseconds(),
+		}, nil
+	} else {
+		parseErr = errParse2
+		raw = raw2
 	}
 
 	// Degrade safely to a fail action rather than crashing the loop.

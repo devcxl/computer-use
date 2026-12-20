@@ -174,4 +174,25 @@ func TestOpenAIClientFallbackAndRetry(t *testing.T) {
 			t.Fatalf("got path %q, want /v1/chat/completions", gotPath)
 		}
 	})
+
+	t.Run("repair_api_500_propagates_error", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"not json"}}]}`))
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`upstream failure`))
+		}))
+		defer srv.Close()
+
+		cli, _ := NewOpenAIClient(OpenAIConfig{BaseURL: srv.URL, Model: "m", MaxRetries: -1})
+		cli.retryBaseBackoff = time.Millisecond
+
+		if _, err := cli.NextAction(context.Background(), DecisionRequest{Task: "t", Step: 1, MaxSteps: 1, ImageBytes: []byte{1}}); err == nil {
+			t.Fatalf("expected upstream 500 error during repair to propagate, got nil")
+		}
+	})
 }
