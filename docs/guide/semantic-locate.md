@@ -122,20 +122,22 @@ flowchart TD
 
 1. **已完成：内嵌 ONNX Runtime + PP-OCRv4 引擎（`internal/ocr/`）**
    - 极薄 CGo 桥接系统 `libonnxruntime.so`（带 `CGO_ENABLED=0` 安全降级 stub），共享进程级 `OrtEnv`，优先 CUDA 并静默回退 CPU；
-   - 纯 Go 实现 DBNet 检测前后处理（32 对齐双线性缩放、4 连通 BFS、`area*unclipRatio/perimeter` 框扩张）与 Rec 批量按宽排序推理、CTC 贪心解码；
+   - 默认 `DetLimitSide=1280`（2K 屏小字清晰），`click_text` 未命中时自动 `1600` 高清重试一次；`zoom/crop` 局部裁剪图走原生分辨率（小图自动 1.5× 放大），单次推理 ~60 ms；
    - 内置 `DiffRatio` 感知缓存、`computer-use ocr-init` 多镜像模型下载与 `computer-use ocr-probe` 实测工具。
-2. **已完成：语义匹配与消歧引擎（`internal/ocr/match.go`）**
-   - 文本规范化（全半角/空白/大小写）、精确/子串评分、字符比例插值、`region`/`occurrence`/`offset` 消歧与单元测试。
+2. **已完成：无文字图标按钮与小控件优化（Set-of-Mark + AT-SPI2）**
+   - **Zoom 自动 Set-of-Mark（`internal/x11/marks.go`、`internal/mcpserver/marks.go`）**：`desktop_state(zoom_*/crop_*)` 自动融合 AT-SPI2 控件 + 原生分辨率 OCR + 纯 Go 视觉图标/开关检测，在放大图上绘制 `[1][2][3]` 编号，支持通过 `mark_id` 零误差点击图标和开关中心；
+   - **点空安全纠偏（`nearby_targets`）**：点击返回 `outcome="unchanged"` 时自动扫描周边 ±130×90 px 控件并缓存 `mark_id`，省去二次 `zoom` 且避免盲目偏移误删；
+   - **Linux AT-SPI2 无障碍树（`internal/a11y/`）**：纯 Go D-Bus 直连 `org.a11y.Bus`，支持 `desktop_state(include_ui=true)` 读取控件 `role / checked / value` 状态、`click_text` 按 `aria-label` 兜底点击无文字图标，并提供 `computer-use a11y-probe` 与 `mcp -enable-a11y` 选项；
+   - **防错与剪贴板**：兼容 `click`+`text` 自动转 `click_text`；`desktop_state(include_clipboard=true)` 按需读剪贴板，并在指令中引导跨应用密钥传递优先直接 `ctrl+v`。
 3. **已完成：MCP 语义动作与 `desktop_sequence` 集成（`internal/mcpserver/`）**
-   - 接入 `click_text`、`wait_for_text` 与 `desktop_state(include_ocr)`；
+   - 接入 `click_text`、`wait_for_text`、`mark_id`、`nearby_targets` 与 `desktop_state(include_ocr / include_marks / include_ui / include_clipboard)`；
    - 所有解析坐标强制经过 `SafetyGate`（危险区确认/黑名单/急停熔断完全复用）；
    - 补齐 `InMemoryTransports` 端到端 `-race` 单测。
-4. **后续按需：实机复测与纯图标兜底评估**
-   - 复测微信与 B 站任务，记录优化前后回合数与总耗时；
-   - 仅当实测显示“无文字纯图标”仍是主要瓶颈时，再评估按标准 OpenAI 兼容接口引入独立视觉 Grounding 兜底。
+4. **后续按需：轻量 UI 图标检测 ONNX 模型**
+   - 若极低对比度扁平图标在纯 Go 视觉检测 + AT-SPI2 之外仍有漏检，可直接复用现有 `ort_cgo.go` 接入 ~10 MB 的 YOLOv8-UI ONNX 模型增强 `marks` 召回。
 
 ## 7. 已知边界
 
-- **无文字目标**：纯图标（放大镜、齿轮、加号）与无占位符空白输入框仍需依赖主 VLM + `zoom`/`grid` 或相对 `offset_x/offset_y` 定位；
-- **零侵入降级**：未执行 `ocr-init`（或以 `CGO_ENABLED=0` 编译）时所有既有功能完全不受影响，调用语义动作时返回清晰提示引导回退坐标点击；
-- **安全不降级**：OCR 解析出的所有目标坐标一律换算回归一化坐标并经过现有 `SafetyGate` 检查，绝不绕过危险区域与急停熔断。
+- **AT-SPI2 覆盖面**：GTK / Qt / Firefox 默认暴露无障碍树；Chromium / Electron 需开启 `org.a11y.Status.IsEnabled=true`（可传 `computer-use mcp -enable-a11y` 或在 Xfce 设置启用辅助技术）；对不支持 AT-SPI2 的自定义绘制窗口（如 Canvas/游戏），自动由 Zoom Set-of-Mark 视觉检测兜底；
+- **零侵入降级**：未执行 `ocr-init`（或以 `CGO_ENABLED=0` 编译）时所有既有功能完全不受影响；
+- **安全不降级**：OCR、AT-SPI2、`mark_id` 解析出的所有目标坐标一律换算回归一化坐标并经过现有 `SafetyGate` 检查，绝不绕过危险区域与急停熔断。

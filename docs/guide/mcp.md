@@ -23,6 +23,8 @@
 | `-no-ocr` | `false` | 显式关闭 OCR（即使本地已下载模型） |
 | `-ocr-url` / `CU_OCR_URL` | 空（可选） | 兼容选项：显式覆盖为外部 HTTP OCR 服务地址 |
 | `-ocr-min-score` | `0.65` | OCR 识别框最低置信度阈值 |
+| `-no-a11y` | `false` | 关闭 Linux AT-SPI2 无障碍树查询（默认开启，可读取按钮/开关 `aria-label`、选中态与输入框值） |
+| `-enable-a11y` | `false` | 启动时通过 D-Bus 开启 `org.a11y.Status.IsEnabled=true`（让 Chromium / Electron 动态暴露网页 DOM 无障碍树） |
 | `-hotkey` | `super+f12` | 全局急停热键（穿透 X11 菜单/全屏 Grab） |
 | `-auto-deny-high` | `false` | 设为 `true` 时彻底禁止危险区动作，即使传 `confirm_danger_zone: true` 也不放行 |
 | `-log-dir` | 空（不落盘） | 传入目录路径时将每次 MCP 调用记录至 `session.jsonl`（权限 `0700`/`0600`） |
@@ -85,20 +87,21 @@ claude mcp add computer-use \
 
 ### `desktop_state`（只读）
 获取当前主屏状态，不改变桌面：
-- 入参：`include_screenshot`（默认 `true`）、`include_ocr`（默认 `false`，内嵌 OCR 就绪后返回窗口内所有文字及坐标）、`ocr_scope`（`window` / `screen`）、`grid`（可选覆盖 `-grid`）、**`zoom_x / zoom_y / zoom_radius`**（推荐居中放大，避免手动算错裁剪框）或 `crop_x / crop_y / crop_w / crop_h`。
-- 返回：`halted` 状态、`coord_scale`、主屏与缩放图尺寸、`view_bounds`、光标坐标、活动窗口（ID / 标题 / `WM_CLASS` + **`active_window_bounds`** 窗口几何）、可选 `ocr` 文字清单，以及 `ImageContent`（或 `file` 模式下的 `file_path`）。
+- 入参：`include_screenshot`（默认 `true`）、`include_ocr`（默认 `false`；传 `zoom_*`/`crop_*` 时自动对**原生分辨率裁剪图**做 OCR，小字识别率大幅提升）、`include_marks`（传 `zoom_*`/`crop_*` 时**默认自动开启**，融合 AT-SPI2 + OCR + 纯 Go 视觉图标/开关检测，在放大图上绘制 `[1][2][3]` Set-of-Mark 编号并返回精确 `marks` 坐标）、`include_ui`（默认 `false`，查询当前窗口 AT-SPI2 交互控件及其 `role / checked / value` 状态）、`include_clipboard`（默认 `false`，按需读取 X11 剪贴板文本，最多 8 KB）、`ocr_scope`（`window` / `screen`）、`grid`（可选覆盖 `-grid`）、**`zoom_x / zoom_y / zoom_radius`** 或 `crop_x / crop_y / crop_w / crop_h`。
+- 返回：`halted` 状态、`coord_scale`、主屏与缩放图尺寸、`view_bounds`、光标坐标、活动窗口（ID / PID / 标题 / `WM_CLASS` + **`active_window_bounds`**）、可选 `ocr` / `marks` / `ui_elements` / `clipboard`，以及 `ImageContent`（或 `file` 模式下的 `file_path`）。
 
 ### `desktop_sequence`（推荐：批量原子动作）
-一次提交 1~20 个连续动作（如 `[activate app="wechat", click_text "文件传输助手", type "你好", key "enter"]` 或 `[click_text "标题" (offset_x=100), type "标题", click_text "立即发布" (region="bottom"), wait_for_text "发布成功"]`），大幅削减外部 LLM 往返回合：
-- 入参：`steps`（动作数组，支持 `click`/`double_click`/`right_click`/`drag`/`scroll`/`key`/`type`/`wait`/`activate`/`click_text`/`wait_for_text`，每步支持 `delay_ms` 与 `confirm_danger_zone`）、`step_delay_ms`（默认 `60ms`）、`include_screenshot`（默认 `true`，仅末尾返回 1 张图）、`grid`。
-- 执行特性：每步执行前均实时检查安全门控、急停熔断与 Fail-safe；`click_text` 解析出的坐标强制经过 `SafetyGate` 校验，未命中或歧义时立即停步并返回候选列表与截图；全部完成后仅执行 1 次双阶段帧差校验与截屏（末步为已命中的 `wait_for_text` 时直接返回 `matched`）。
+一次提交 1~20 个连续动作（如 `[activate app="wechat", click_text "文件传输助手", type "你好", key "enter"]` 或 `[click mark_id=2, type "标题", click_text "立即发布" (region="bottom"), wait_for_text "发布成功"]`），大幅削减外部 LLM 往返回合：
+- 入参：`steps`（动作数组，支持 `click`/`double_click`/`right_click`/`drag`/`scroll`/`key`/`type`/`wait`/`activate`/`click_text`/`wait_for_text`；点击类动作支持直接传 **`mark_id`** 精准命中图标/开关中心，也兼容 `click`+`text` 自动转 `click_text`；每步支持 `delay_ms` 与 `confirm_danger_zone`）、`step_delay_ms`（默认 `60ms`）、`include_screenshot`（默认 `true`，仅末尾返回 1 张图）、`grid`。
+- 执行特性：每步执行前均实时检查安全门控、急停熔断与 Fail-safe；`click_text` / `mark_id` 解析出的坐标强制经过 `SafetyGate` 校验；`click_text` 在 OCR 未命中时自动提升检测分辨率至 `1600` 重试，并进一步回退 AT-SPI2 `aria-label`（可直接点无文字图标按钮）。
 
 ### `desktop_action`（单步写操作）
 串行执行单个原子操作，自动经过安全门控、XTEST/剪贴板注入与自适应双阶段帧差校验：
-- 入参：`type`（`click` / `double_click` / `right_click` / `drag` / `scroll` / `key` / `type` / `wait` / `activate` / **`click_text`** / **`wait_for_text`**）、坐标/语义与动作参数、`include_screenshot`（默认 `true`）、`grid`、`confirm_danger_zone`。
-- `activate` 动作：通过 `app`（匹配 `WM_CLASS` / 实例 / 标题子串，取最匹配且未最小化的窗口）或 `window_id`（来自 `desktop_windows`）直接聚焦并恢复已有窗口，例如 `{"type":"activate","app":"wechat"}`；可放在 `desktop_sequence` 首步，一步完成「唤出应用 → 点击 → 输入 → 发送」。
-- `click_text` / `wait_for_text`（运行一次 `computer-use ocr-init` 即自动启用）：详见[内嵌 OCR 语义定位方案](./semantic-locate)。
-- 返回：`status`（`ok` / `blocked` / `needs_confirmation` / `loop_guard` / `not_found` / `ambiguous` / `halted`）、双阶段校验结果（`changed` / `unchanged` / `still_changing` / `waited` / `matched` / `timeout`）、可选 `ocr` 定位信息、最新窗口几何与动作后截图。
+- 入参：`type`（`click` / `double_click` / `right_click` / `drag` / `scroll` / `key` / `type` / `wait` / `activate` / **`click_text`** / **`wait_for_text`**）、**`mark_id`**（来自最新 `marks` / `ui_elements` / `nearby_targets`）、坐标/语义与动作参数、`include_screenshot`（默认 `true`）、`grid`、`confirm_danger_zone`。
+- `activate` 动作：通过 `app`（匹配 `WM_CLASS` / 实例 / 标题子串，取最匹配且未最小化的窗口）或 `window_id`（来自 `desktop_windows`）直接聚焦并恢复已有窗口，例如 `{"type":"activate","app":"wechat"}`。
+- `click_text` / `wait_for_text`（运行一次 `computer-use ocr-init` 即自动启用）：详见[内嵌 OCR、Set-of-Mark 与 AT-SPI2 语义定位](./semantic-locate)。
+- **点空安全纠偏（`nearby_targets`）**：若点击返回 `outcome="unchanged"`，服务端不盲目乱点邻近像素，而是快速扫描点击点周边 ±130×90 px 内的控件并返回 `nearby_targets`（含 `mark_id` 与精确中心），下一轮直接按 `mark_id` 点中，无需额外 `zoom`。
+- 返回：`status`（`ok` / `blocked` / `needs_confirmation` / `loop_guard` / `not_found` / `ambiguous` / `halted`）、双阶段校验结果（`changed` / `unchanged` / `still_changing` / `waited` / `matched` / `timeout`）、可选 `ocr` / `nearby_targets`、最新窗口几何与动作后截图。
 
 ## 4. MCP 模式安全与急停熔断
 
