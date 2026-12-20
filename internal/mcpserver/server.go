@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"image"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -89,18 +91,26 @@ type ActionInput struct {
 	ConfirmDangerZone bool     `json:"confirm_danger_zone,omitempty" jsonschema:"Set true only after explicit human confirmation for a danger-zone click/drag (never bypasses blocked key combos)."`
 }
 
+type viewBounds struct {
+	XMin float64 `json:"x_min"`
+	YMin float64 `json:"y_min"`
+	XMax float64 `json:"x_max"`
+	YMax float64 `json:"y_max"`
+}
+
 type screenshotMeta struct {
-	Width    int    `json:"width"`
-	Height   int    `json:"height"`
-	Format   string `json:"format"`
-	Grid     bool   `json:"grid"`
-	Cropped  bool   `json:"cropped,omitempty"`
-	FilePath string `json:"file_path,omitempty"`
+	Width      int         `json:"width"`
+	Height     int         `json:"height"`
+	Format     string      `json:"format"`
+	Grid       bool        `json:"grid"`
+	Cropped    bool        `json:"cropped,omitempty"`
+	ViewBounds *viewBounds `json:"view_bounds,omitempty"`
+	FilePath   string      `json:"file_path,omitempty"`
 }
 
 type cursorMeta struct {
-	X int `json:"x"`
-	Y int `json:"y"`
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
 }
 
 type statePayload struct {
@@ -138,12 +148,15 @@ type auditEntry struct {
 
 // Server exposes X11 desktop perception and atomic actions over MCP.
 type Server struct {
-	cfg     Config
-	deps    Dependencies
-	mcpSrv  *mcp.Server
-	logFile *os.File
-	logMu   sync.Mutex
-	seq     atomic.Int64
+	cfg      Config
+	deps     Dependencies
+	mcpSrv   *mcp.Server
+	logFile  *os.File
+	logMu    sync.Mutex
+	tempDir  string
+	tempMu   sync.Mutex
+	auditSeq atomic.Int64
+	frameSeq atomic.Int64
 
 	// execMu serializes desktop actions and captures so parallel LLM tool calls never collide.
 	execMu sync.Mutex
@@ -162,6 +175,16 @@ type Server struct {
 
 // New creates a configured MCP server ready to run over stdio or in-memory transport.
 func New(cfg Config, deps Dependencies) (*Server, error) {
+	if deps.Env == nil {
+		return nil, fmt.Errorf("mcpserver requires non-nil Env dependency")
+	}
+	if deps.Backend == nil {
+		return nil, fmt.Errorf("mcpserver requires non-nil Backend dependency")
+	}
+	if deps.Text == nil {
+		return nil, fmt.Errorf("mcpserver requires non-nil Text dependency")
+	}
+
 	def := DefaultConfig()
 	if cfg.CoordScale == "" {
 		cfg.CoordScale = def.CoordScale
@@ -174,8 +197,12 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 	if cfg.MaxImageDim <= 0 {
 		cfg.MaxImageDim = def.MaxImageDim
 	}
-	if cfg.ImageFormat == "" {
+	cfg.ImageFormat = strings.ToLower(strings.TrimSpace(cfg.ImageFormat))
+	if cfg.ImageFormat == "" || cfg.ImageFormat == "jpg" {
 		cfg.ImageFormat = def.ImageFormat
+	}
+	if cfg.ImageFormat != "jpeg" && cfg.ImageFormat != "png" {
+		return nil, fmt.Errorf("unsupported image_format %q (want jpeg or png)", cfg.ImageFormat)
 	}
 	if cfg.JPEGQuality <= 0 || cfg.JPEGQuality > 100 {
 		cfg.JPEGQuality = def.JPEGQuality
@@ -236,16 +263,27 @@ func (s *Server) MCP() *mcp.Server {
 	return s.mcpSrv
 }
 
-// Close flushes and closes any open audit log file.
+// Close flushes any open audit log file and cleans up any session-owned temporary directory.
 func (s *Server) Close() error {
+	var firstErr error
 	s.logMu.Lock()
-	defer s.logMu.Unlock()
 	if s.logFile != nil {
-		err := s.logFile.Close()
+		if err := s.logFile.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 		s.logFile = nil
-		return err
 	}
-	return nil
+	s.logMu.Unlock()
+
+	s.tempMu.Lock()
+	if s.tempDir != "" {
+		if err := os.RemoveAll(s.tempDir); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		s.tempDir = ""
+	}
+	s.tempMu.Unlock()
+	return firstErr
 }
 
 // TriggerEmergencyStop permanently latches this MCP session into a halted state
@@ -340,6 +378,7 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 
 	halted, haltReason := s.IsHalted()
 	mon := s.deps.Env.PrimaryMonitor()
+	encW, encH := x11.ScaledSize(mon.Width, mon.Height, s.cfg.MaxImageDim)
 	cx, cy, err := s.deps.Env.CursorPos()
 	if err != nil {
 		return nil, nil, fmt.Errorf("query cursor: %w", err)
@@ -354,7 +393,7 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 		HaltReason:   haltReason,
 		CoordScale:   string(s.cfg.CoordScale),
 		Monitor:      mon,
-		Cursor:       cursorMeta{X: cx, Y: cy},
+		Cursor:       s.formatCursor(cx, cy, mon, encW, encH),
 		ActiveWindow: win,
 	}
 
@@ -390,6 +429,10 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 	s.execMu.Lock()
 	defer s.execMu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
 	if halted, reason := s.IsHalted(); halted {
 		msg := fmt.Sprintf("EMERGENCY STOP ACTIVE (%s). Desktop control is permanently locked for this session; stop all actions and report to the user.", reason)
 		payload := actionPayload{
@@ -402,23 +445,24 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 	}
 
 	mon := s.deps.Env.PrimaryMonitor()
+	encW, encH := x11.ScaledSize(mon.Width, mon.Height, s.cfg.MaxImageDim)
 	cx, cy, err := s.deps.Env.CursorPos()
 	if err != nil {
 		return nil, nil, fmt.Errorf("query cursor: %w", err)
 	}
+	cur := s.formatCursor(cx, cy, mon, encW, encH)
 	if err := s.deps.Safety.CheckFailSafe(cx, cy, mon); err != nil {
 		s.TriggerEmergencyStop(err.Error())
 		payload := actionPayload{
 			Status:     "halted",
 			Reason:     fmt.Sprintf("EMERGENCY STOP ACTIVE (%v). Stop all actions and report to the user.", err),
 			CoordScale: string(s.cfg.CoordScale),
-			Cursor:     cursorMeta{X: cx, Y: cy},
+			Cursor:     cur,
 		}
 		s.writeAudit("desktop_action", in, payload, start)
 		return buildToolResult(payload, nil, true), nil, nil
 	}
 
-	encW, encH := x11.ScaledSize(mon.Width, mon.Height, s.cfg.MaxImageDim)
 	rawAct := action.Action{
 		Type:       action.ActionType(in.Type),
 		X:          in.X,
@@ -450,7 +494,7 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 			Status:       "blocked",
 			Reason:       gate.Reason,
 			CoordScale:   string(s.cfg.CoordScale),
-			Cursor:       cursorMeta{X: cx, Y: cy},
+			Cursor:       cur,
 			ActiveWindow: win,
 		}
 		s.writeAudit("desktop_action", in, payload, start)
@@ -462,7 +506,7 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 				Status:       "blocked",
 				Reason:       "danger zone action auto-denied by server policy: " + gate.Reason,
 				CoordScale:   string(s.cfg.CoordScale),
-				Cursor:       cursorMeta{X: cx, Y: cy},
+				Cursor:       cur,
 				ActiveWindow: win,
 			}
 			s.writeAudit("desktop_action", in, payload, start)
@@ -474,7 +518,7 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 				Reason:       gate.Reason,
 				Hint:         "Ask the human user for explicit confirmation before retrying this danger-zone action with confirm_danger_zone=true.",
 				CoordScale:   string(s.cfg.CoordScale),
-				Cursor:       cursorMeta{X: cx, Y: cy},
+				Cursor:       cur,
 				ActiveWindow: win,
 			}
 			s.writeAudit("desktop_action", in, payload, start)
@@ -490,7 +534,7 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 			Reason:       fmt.Sprintf("blocked repeating the exact same ineffective action %q %d times in a row", sig, s.sameUnchangedCount),
 			Hint:         "Re-inspect the screen using desktop_state (consider grid=true or crop_x/y/w/h) and try different coordinates or another approach.",
 			CoordScale:   string(s.cfg.CoordScale),
-			Cursor:       cursorMeta{X: cx, Y: cy},
+			Cursor:       cur,
 			ActiveWindow: win,
 		}
 		s.writeAudit("desktop_action", in, payload, start)
@@ -616,7 +660,7 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 	}
 
 	endCX, endCY, _ := s.deps.Env.CursorPos()
-	payload.Cursor = cursorMeta{X: endCX, Y: endCY}
+	payload.Cursor = s.formatCursor(endCX, endCY, mon, encW, encH)
 	payload.ActiveWindow = postWin
 
 	includeImg := true
@@ -682,7 +726,14 @@ func (s *Server) prepareScreenshot(
 		yMax = *cropY + *cropH
 	}
 
-	scaled := x11.ResizeMaxDim(workFrame, s.cfg.MaxImageDim)
+	var scaled *image.RGBA
+	if cropped {
+		// Zoom small crops up (max 3x, capped at min(MaxImageDim, 768)) so tiny targets are legible.
+		zoomTarget := min(s.cfg.MaxImageDim, 768)
+		scaled = x11.ZoomToMinMaxDim(workFrame, zoomTarget, 3.0)
+	} else {
+		scaled = x11.ResizeMaxDim(workFrame, s.cfg.MaxImageDim)
+	}
 	if useGrid {
 		scaled = x11.DrawCoordGrid(scaled, xMin, yMin, xMax, yMax, 10)
 	}
@@ -698,6 +749,12 @@ func (s *Server) prepareScreenshot(
 		Format:  s.cfg.ImageFormat,
 		Grid:    useGrid,
 		Cropped: cropped,
+		ViewBounds: &viewBounds{
+			XMin: xMin,
+			YMin: yMin,
+			XMax: xMax,
+			YMax: yMax,
+		},
 	}
 
 	if s.cfg.ImageMode == ImageModeFile {
@@ -746,19 +803,64 @@ func (s *Server) toNormalized(x, y float64, encW, encH int) (float64, float64, e
 	}
 }
 
+func (s *Server) formatCursor(cx, cy int, mon x11.Monitor, encW, encH int) cursorMeta {
+	if mon.Width <= 1 || mon.Height <= 1 {
+		return cursorMeta{}
+	}
+	nx := float64(cx-mon.X) / float64(mon.Width-1)
+	ny := float64(cy-mon.Y) / float64(mon.Height-1)
+	if nx < 0 {
+		nx = 0
+	} else if nx > 1 {
+		nx = 1
+	}
+	if ny < 0 {
+		ny = 0
+	} else if ny > 1 {
+		ny = 1
+	}
+
+	switch s.cfg.CoordScale {
+	case action.ScalePixel:
+		return cursorMeta{
+			X: math.Round(nx * float64(encW)),
+			Y: math.Round(ny * float64(encH)),
+		}
+	case action.ScaleNormalized1:
+		return cursorMeta{
+			X: math.Round(nx*10000) / 10000,
+			Y: math.Round(ny*10000) / 10000,
+		}
+	default: // grid_1000
+		return cursorMeta{
+			X: math.Round(nx * 1000),
+			Y: math.Round(ny * 1000),
+		}
+	}
+}
+
 func (s *Server) saveFrameFile(data []byte, tag string) (string, error) {
 	dir := s.cfg.LogDir
 	if dir == "" {
-		dir = filepath.Join(os.TempDir(), "computer-use-mcp")
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+		s.tempMu.Lock()
+		if s.tempDir == "" {
+			td, err := os.MkdirTemp("", "computer-use-mcp-*")
+			if err != nil {
+				s.tempMu.Unlock()
+				return "", fmt.Errorf("create temp frame dir: %w", err)
+			}
+			s.tempDir = td
+		}
+		dir = s.tempDir
+		s.tempMu.Unlock()
+	} else if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("create frame dir: %w", err)
 	}
 	ext := "jpg"
 	if s.cfg.ImageFormat == "png" {
 		ext = "png"
 	}
-	n := s.seq.Add(1)
+	n := s.frameSeq.Add(1)
 	name := fmt.Sprintf("mcp_%04d_%s.%s", n, tag, ext)
 	fullPath := filepath.Join(dir, name)
 	if err := os.WriteFile(fullPath, data, 0o600); err != nil {
@@ -775,7 +877,7 @@ func (s *Server) writeAudit(tool string, in any, res any, start time.Time) {
 	}
 	entry := auditEntry{
 		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
-		Seq:       s.seq.Add(1),
+		Seq:       s.auditSeq.Add(1),
 		Tool:      tool,
 		Input:     in,
 		Result:    res,

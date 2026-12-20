@@ -198,7 +198,10 @@ func TestMCPServerCoreFlowSafetyLoopAndHalt(t *testing.T) {
 		t.Fatalf("expected exactly 2 tools, got %d", len(toolsRes.Tools))
 	}
 
-	// 2. desktop_state with grid=true and crop returns TextContent + JPEG ImageContent.
+	// 2. desktop_state with grid=true and crop returns TextContent + zoomed JPEG ImageContent,
+	//    view_bounds, and cursor normalized to grid_1000.
+	desk.cursorX = 960
+	desk.cursorY = 540
 	stateRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name: "desktop_state",
 		Arguments: map[string]any{
@@ -211,6 +214,20 @@ func TestMCPServerCoreFlowSafetyLoopAndHalt(t *testing.T) {
 	}
 	if len(stateRes.Content) != 2 {
 		t.Fatalf("expected TextContent + ImageContent, got %d items", len(stateRes.Content))
+	}
+	sp := decodeTextPayload(t, stateRes)
+	curMap := sp["cursor"].(map[string]any)
+	if curMap["x"].(float64) != 500 || curMap["y"].(float64) != 500 {
+		t.Fatalf("expected cursor in grid_1000 (500,500), got %v", curMap)
+	}
+	ssMap := sp["screenshot"].(map[string]any)
+	vbMap := ssMap["view_bounds"].(map[string]any)
+	if vbMap["x_min"].(float64) != 100 || vbMap["x_max"].(float64) != 600 {
+		t.Fatalf("unexpected crop view_bounds: %v", vbMap)
+	}
+	// Cropped 100x60 region should be zoomed up (3x -> 300x180).
+	if ssMap["width"].(float64) != 300 || ssMap["height"].(float64) != 180 {
+		t.Fatalf("expected zoomed crop 300x180, got %vx%v", ssMap["width"], ssMap["height"])
 	}
 	ic, ok := stateRes.Content[1].(*mcp.ImageContent)
 	if !ok || ic.MIMEType != "image/jpeg" || len(ic.Data) < 100 {
@@ -383,5 +400,59 @@ func TestMCPServerFileImageMode(t *testing.T) {
 	}
 	if st, err := os.Stat(fp); err != nil || st.Size() == 0 {
 		t.Fatalf("saved frame file invalid: %v", err)
+	}
+}
+
+func TestMCPServerValidationAndTempDirCleanup(t *testing.T) {
+	desk := &fakeDesktop{
+		mon:     x11.Monitor{Name: "eDP-1", Width: 800, Height: 600, Primary: true},
+		frame:   solidRGBA(100, 100, color.RGBA{40, 80, 120, 255}),
+		win:     x11.WindowInfo{ID: 1, Title: "App"},
+		cursorX: 100,
+		cursorY: 100,
+	}
+	fi := &fakeInput{}
+
+	// Reject nil dependencies and invalid image format at startup.
+	if _, err := New(DefaultConfig(), Dependencies{}); err == nil {
+		t.Fatalf("expected error for nil Env")
+	}
+	badCfg := DefaultConfig()
+	badCfg.ImageFormat = "webp"
+	if _, err := New(badCfg, Dependencies{Env: desk, Backend: fi, Text: fi}); err == nil {
+		t.Fatalf("expected error for unsupported image_format webp")
+	}
+
+	// File mode without LogDir creates an isolated temp dir and cleans it up on Close().
+	cfg := DefaultConfig()
+	cfg.ImageMode = ImageModeFile
+	srv, err := New(cfg, Dependencies{
+		Env:     desk,
+		Backend: fi,
+		Text:    fi,
+		Waiter:  fastMCPWaiter(),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	cs, cleanup := connectTestSession(t, srv)
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "desktop_state",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		cleanup()
+		t.Fatalf("desktop_state temp file mode: %v", err)
+	}
+	fp := decodeTextPayload(t, res)["screenshot"].(map[string]any)["file_path"].(string)
+	if _, err := os.Stat(fp); err != nil {
+		cleanup()
+		t.Fatalf("expected temp frame file to exist: %v", err)
+	}
+
+	cleanup() // closes server and removes session tempDir
+	if _, err := os.Stat(fp); !os.IsNotExist(err) {
+		t.Fatalf("expected temp frame file %q to be removed on Server.Close(), got err=%v", fp, err)
 	}
 }
