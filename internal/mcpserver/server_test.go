@@ -18,12 +18,14 @@ import (
 )
 
 type fakeDesktop struct {
-	mu      sync.Mutex
-	mon     x11.Monitor
-	frame   *image.RGBA
-	win     x11.WindowInfo
-	cursorX int
-	cursorY int
+	mu        sync.Mutex
+	mon       x11.Monitor
+	frame     *image.RGBA
+	win       x11.WindowInfo
+	cursorX   int
+	cursorY   int
+	windows   []x11.AppWindow
+	activated []uint32
 }
 
 func (d *fakeDesktop) PrimaryMonitor() x11.Monitor { return d.mon }
@@ -42,6 +44,23 @@ func (d *fakeDesktop) CursorPos() (int, int, error) {
 	defer d.mu.Unlock()
 	return d.cursorX, d.cursorY, nil
 }
+func (d *fakeDesktop) ListWindows() ([]x11.AppWindow, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]x11.AppWindow(nil), d.windows...), nil
+}
+func (d *fakeDesktop) ActivateWindow(id uint32) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.activated = append(d.activated, id)
+	for _, w := range d.windows {
+		if w.ID == id {
+			d.win = x11.WindowInfo{ID: w.ID, Title: w.Title, WMClass: w.WMClass, Instance: w.Instance, Bounds: w.Bounds}
+			break
+		}
+	}
+	return nil
+}
 
 type fakeInput struct {
 	mu       sync.Mutex
@@ -51,9 +70,9 @@ type fakeInput struct {
 	onAction func()
 }
 
-func (f *fakeInput) Move(ctx context.Context, x, y int) error                                { return nil }
-func (f *fakeInput) MouseDown(ctx context.Context, x, y int, btn input.MouseButton) error    { return nil }
-func (f *fakeInput) MouseUp(ctx context.Context, x, y int, btn input.MouseButton) error      { return nil }
+func (f *fakeInput) Move(ctx context.Context, x, y int) error                             { return nil }
+func (f *fakeInput) MouseDown(ctx context.Context, x, y int, btn input.MouseButton) error { return nil }
+func (f *fakeInput) MouseUp(ctx context.Context, x, y int, btn input.MouseButton) error   { return nil }
 func (f *fakeInput) Drag(ctx context.Context, x1, y1, x2, y2 int, btn input.MouseButton, d time.Duration) error {
 	return nil
 }
@@ -189,13 +208,13 @@ func TestMCPServerCoreFlowSafetyLoopAndHalt(t *testing.T) {
 
 	ctx := context.Background()
 
-	// 1. Only 2 tools exposed (no reset-halt tool).
+	// 1. Exactly 4 tools exposed: desktop_state, desktop_windows, desktop_action, desktop_sequence (no reset-halt tool).
 	toolsRes, err := cs.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(toolsRes.Tools) != 2 {
-		t.Fatalf("expected exactly 2 tools, got %d", len(toolsRes.Tools))
+	if len(toolsRes.Tools) != 4 {
+		t.Fatalf("expected exactly 4 tools, got %d", len(toolsRes.Tools))
 	}
 
 	// 2. desktop_state with grid=true and crop returns TextContent + zoomed JPEG ImageContent,
@@ -487,5 +506,208 @@ func TestMCPServerCropClampsEdgeOvershoot(t *testing.T) {
 	vb := decodeTextPayload(t, res)["screenshot"].(map[string]any)["view_bounds"].(map[string]any)
 	if vb["x_min"].(float64) != 800 || vb["x_max"].(float64) != 1000 || vb["y_min"].(float64) != 850 || vb["y_max"].(float64) != 1000 {
 		t.Fatalf("expected clamped view_bounds [800..1000, 850..1000], got %v", vb)
+	}
+}
+
+func TestMCPServerSequenceBatchAndMidBlock(t *testing.T) {
+	desk := &fakeDesktop{
+		mon:     x11.Monitor{Name: "eDP-1", Width: 2000, Height: 1000, Primary: true},
+		frame:   solidRGBA(200, 100, color.RGBA{10, 10, 10, 255}),
+		win:     x11.WindowInfo{ID: 1, Title: "WeChat", WMClass: "wechat", Bounds: &x11.WindowBounds{X: 200, Y: 100, Width: 1000, Height: 800}},
+		cursorX: 1000,
+		cursorY: 500,
+	}
+	fi := &fakeInput{}
+	fi.onAction = func() {
+		desk.mu.Lock()
+		desk.frame = solidRGBA(200, 100, color.RGBA{220, 220, 220, 255})
+		desk.mu.Unlock()
+	}
+
+	srv, err := New(DefaultConfig(), Dependencies{Env: desk, Backend: fi, Text: fi, Waiter: fastMCPWaiter()})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cs, cleanup := connectTestSession(t, srv)
+	defer cleanup()
+
+	ctx := context.Background()
+
+	// 1. Batch [click, type, enter] executes in one MCP call and returns 1 screenshot.
+	seqRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "desktop_sequence",
+		Arguments: map[string]any{
+			"step_delay_ms": 1,
+			"steps": []map[string]any{
+				{"type": "click", "x": 500, "y": 500},
+				{"type": "type", "text": "你好"},
+				{"type": "key", "key": "enter"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("desktop_sequence failed: %v", err)
+	}
+	p := decodeTextPayload(t, seqRes)
+	if p["status"] != "ok" || p["outcome"] != "changed" || p["completed_steps"].(float64) != 3 {
+		t.Fatalf("unexpected sequence payload: %v", p)
+	}
+	if len(seqRes.Content) != 2 {
+		t.Fatalf("expected 1 text + 1 final screenshot, got %d items", len(seqRes.Content))
+	}
+	if len(fi.clicks) != 1 || len(fi.typed) != 1 || fi.typed[0] != "你好" || len(fi.keys) != 1 || fi.keys[0] != "enter" {
+		t.Fatalf("unexpected executed inputs: clicks=%v typed=%v keys=%v", fi.clicks, fi.typed, fi.keys)
+	}
+
+	// Verify active_window_bounds is scaled to grid_1000: X=200/2000->100, Y=100/1000->100, W~500, H~800.
+	wb := p["active_window_bounds"].(map[string]any)
+	if wb["x"].(float64) != 100 || wb["y"].(float64) != 100 || wb["width"].(float64) != 500 || wb["height"].(float64) != 800 {
+		t.Fatalf("unexpected active_window_bounds: %v", wb)
+	}
+
+	// 2. Sequence stops immediately if a mid-sequence step hits a blocked combo.
+	blockRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "desktop_sequence",
+		Arguments: map[string]any{
+			"step_delay_ms":      1,
+			"include_screenshot": false,
+			"steps": []map[string]any{
+				{"type": "click", "x": 400, "y": 400},
+				{"type": "key", "key": "alt+f4"},
+				{"type": "type", "text": "should-not-run"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("desktop_sequence mid-block failed: %v", err)
+	}
+	bp := decodeTextPayload(t, blockRes)
+	if bp["status"] != "blocked" || bp["completed_steps"].(float64) != 1 {
+		t.Fatalf("expected mid-sequence stop at step 1, got %v", bp)
+	}
+	if len(fi.typed) != 1 {
+		t.Fatalf("step after blocked action must not execute, typed=%v", fi.typed)
+	}
+}
+
+func TestMCPServerListWindowsAndActivate(t *testing.T) {
+	desk := &fakeDesktop{
+		mon:     x11.Monitor{Name: "eDP-1", X: 0, Y: 0, Width: 2000, Height: 1000, Primary: true},
+		frame:   solidRGBA(200, 100, color.RGBA{10, 10, 10, 255}),
+		win:     x11.WindowInfo{ID: 1, Title: "VS Code", WMClass: "code"},
+		cursorX: 500,
+		cursorY: 500,
+		windows: []x11.AppWindow{
+			{ID: 1, Title: "VS Code", WMClass: "code", Active: true, Bounds: &x11.WindowBounds{X: 0, Y: 0, Width: 2000, Height: 1000}},
+			{ID: 2, Title: "微信", WMClass: "wechat", Instance: "wechat", Minimized: true, Bounds: &x11.WindowBounds{X: 400, Y: 200, Width: 800, Height: 600}},
+		},
+	}
+	fi := &fakeInput{}
+	srv, err := New(DefaultConfig(), Dependencies{Env: desk, Backend: fi, Text: fi, Waiter: fastMCPWaiter()})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cs, cleanup := connectTestSession(t, srv)
+	defer cleanup()
+	ctx := context.Background()
+
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "desktop_windows",
+		Arguments: map[string]any{"query": "wechat"},
+	})
+	if err != nil {
+		t.Fatalf("desktop_windows: %v", err)
+	}
+	payload := decodeTextPayload(t, res)
+	if payload["count"].(float64) != 1 {
+		t.Fatalf("expected 1 filtered window, got %v", payload)
+	}
+	w := payload["windows"].([]any)[0].(map[string]any)
+	if w["window_id"].(float64) != 2 || w["minimized"].(bool) != true {
+		t.Fatalf("unexpected window entry: %v", w)
+	}
+	cb := w["coord_bounds"].(map[string]any)
+	if cb["x"].(float64) != 200 || cb["y"].(float64) != 200 || cb["width"].(float64) != 400 || cb["height"].(float64) != 600 {
+		t.Fatalf("unexpected coord_bounds: %v", cb)
+	}
+
+	seqRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "desktop_sequence",
+		Arguments: map[string]any{
+			"step_delay_ms":      1,
+			"include_screenshot": false,
+			"steps": []map[string]any{
+				{"type": "activate", "app": "wechat"},
+				{"type": "click", "x": 500, "y": 500},
+				{"type": "type", "text": "hi"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("desktop_sequence activate: %v", err)
+	}
+	sp := decodeTextPayload(t, seqRes)
+	if sp["status"] != "ok" || sp["completed_steps"].(float64) != 3 {
+		t.Fatalf("unexpected sequence payload: %v", sp)
+	}
+	aw := sp["active_window"].(map[string]any)
+	if aw["window_id"].(float64) != 2 || aw["wm_class"] != "wechat" {
+		t.Fatalf("expected active window switched to wechat, got %v", aw)
+	}
+	if len(desk.activated) != 1 || desk.activated[0] != 2 {
+		t.Fatalf("expected window 2 activated, got %v", desk.activated)
+	}
+	if len(fi.clicks) != 1 || len(fi.typed) != 1 || fi.typed[0] != "hi" {
+		t.Fatalf("unexpected inputs after activate: clicks=%v typed=%v", fi.clicks, fi.typed)
+	}
+
+	// Activate by window_id via desktop_action as well.
+	actRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "desktop_action",
+		Arguments: map[string]any{
+			"type":               "activate",
+			"window_id":          1,
+			"include_screenshot": false,
+		},
+	})
+	if err != nil {
+		t.Fatalf("desktop_action activate: %v", err)
+	}
+	if decodeTextPayload(t, actRes)["status"] != "ok" {
+		t.Fatalf("expected ok activate payload, got %v", decodeTextPayload(t, actRes))
+	}
+	if len(desk.activated) != 2 || desk.activated[1] != 1 {
+		t.Fatalf("expected fallback window 1 activation, got %v", desk.activated)
+	}
+}
+
+func TestMCPServerCenteredZoom(t *testing.T) {
+	desk := &fakeDesktop{
+		mon:     x11.Monitor{Name: "eDP-1", Width: 1000, Height: 1000, Primary: true},
+		frame:   solidRGBA(200, 200, color.RGBA{30, 60, 90, 255}),
+		win:     x11.WindowInfo{ID: 1, Title: "App"},
+		cursorX: 500,
+		cursorY: 500,
+	}
+	fi := &fakeInput{}
+	srv, err := New(DefaultConfig(), Dependencies{Env: desk, Backend: fi, Text: fi, Waiter: fastMCPWaiter()})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cs, cleanup := connectTestSession(t, srv)
+	defer cleanup()
+
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "desktop_state",
+		Arguments: map[string]any{
+			"zoom_x": 500, "zoom_y": 500, "zoom_radius": 100, "grid": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("desktop_state zoom failed: %v", err)
+	}
+	vb := decodeTextPayload(t, res)["screenshot"].(map[string]any)["view_bounds"].(map[string]any)
+	if vb["x_min"].(float64) != 400 || vb["x_max"].(float64) != 600 || vb["y_min"].(float64) != 400 || vb["y_max"].(float64) != 600 {
+		t.Fatalf("expected centered zoom view_bounds [400..600, 400..600], got %v", vb)
 	}
 }

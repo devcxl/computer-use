@@ -44,9 +44,9 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		CoordScale:    action.ScaleGrid1000,
-		MaxImageDim:   1024,
+		MaxImageDim:   896,
 		ImageFormat:   "jpeg",
-		JPEGQuality:   80,
+		JPEGQuality:   68,
 		ImageMode:     ImageModeInline,
 		GridOverlay:   false,
 		ActionTimeout: 20 * time.Second,
@@ -66,16 +66,46 @@ type Dependencies struct {
 // StateInput defines parameters for the desktop_state tool.
 type StateInput struct {
 	IncludeScreenshot *bool    `json:"include_screenshot,omitempty" jsonschema:"Include screenshot image (default true). Set false to inspect active window/cursor without image tokens."`
-	Grid              *bool    `json:"grid,omitempty" jsonschema:"Overlay a 10x10 coordinate reference grid on the returned screenshot (defaults to server -grid setting)."`
-	CropX             *float64 `json:"crop_x,omitempty" jsonschema:"Optional zoom-crop top-left X in the configured coord_scale."`
-	CropY             *float64 `json:"crop_y,omitempty" jsonschema:"Optional zoom-crop top-left Y in the configured coord_scale."`
-	CropW             *float64 `json:"crop_w,omitempty" jsonschema:"Optional zoom-crop width in the configured coord_scale."`
-	CropH             *float64 `json:"crop_h,omitempty" jsonschema:"Optional zoom-crop height in the configured coord_scale."`
+	Grid              *bool    `json:"grid,omitempty" jsonschema:"Overlay a coordinate reference grid on the returned screenshot (defaults to server -grid setting)."`
+	ZoomX             *float64 `json:"zoom_x,omitempty" jsonschema:"Preferred centered zoom X coordinate in coord_scale (cannot combine with crop_*)."`
+	ZoomY             *float64 `json:"zoom_y,omitempty" jsonschema:"Preferred centered zoom Y coordinate in coord_scale (cannot combine with crop_*)."`
+	ZoomRadius        *float64 `json:"zoom_radius,omitempty" jsonschema:"Half-size of centered zoom box in coord_scale (default 150 for grid_1000/pixel, 0.15 for normalized_1)."`
+	CropX             *float64 `json:"crop_x,omitempty" jsonschema:"Optional exact crop top-left X in coord_scale."`
+	CropY             *float64 `json:"crop_y,omitempty" jsonschema:"Optional exact crop top-left Y in coord_scale."`
+	CropW             *float64 `json:"crop_w,omitempty" jsonschema:"Optional exact crop width in coord_scale."`
+	CropH             *float64 `json:"crop_h,omitempty" jsonschema:"Optional exact crop height in coord_scale."`
+}
+
+// SequenceStep defines one atomic action inside desktop_sequence.
+type SequenceStep struct {
+	Type              string   `json:"type" jsonschema:"Atomic action type: click, double_click, right_click, drag, scroll, key, type, wait, or activate."`
+	X                 *float64 `json:"x,omitempty" jsonschema:"Target X coordinate in coord_scale."`
+	Y                 *float64 `json:"y,omitempty" jsonschema:"Target Y coordinate in coord_scale."`
+	EndX              *float64 `json:"end_x,omitempty" jsonschema:"Drag end X coordinate in coord_scale."`
+	EndY              *float64 `json:"end_y,omitempty" jsonschema:"Drag end Y coordinate in coord_scale."`
+	DX                *int     `json:"dx,omitempty" jsonschema:"Horizontal scroll steps (positive right, negative left)."`
+	DY                *int     `json:"dy,omitempty" jsonschema:"Vertical scroll steps (positive down, negative up)."`
+	Text              *string  `json:"text,omitempty" jsonschema:"Text to enter for type action (supports Chinese and terminal Ctrl+Shift+V)."`
+	Key               *string  `json:"key,omitempty" jsonschema:"Key combination for key action, e.g. ctrl+c, ctrl+shift+v, enter, esc."`
+	DurationMs        *int     `json:"duration_ms,omitempty" jsonschema:"Wait duration in ms for wait action (default 1000, max 10000)."`
+	WindowID          *uint32  `json:"window_id,omitempty" jsonschema:"Target window_id from desktop_windows for activate action."`
+	App               *string  `json:"app,omitempty" jsonschema:"Target app name, WM_CLASS, or title substring for activate action."`
+	DelayMs           *int     `json:"delay_ms,omitempty" jsonschema:"Optional delay in ms after this step before the next step (default step_delay_ms, max 5000)."`
+	Reason            string   `json:"reason,omitempty" jsonschema:"Brief description of intent for audit logging."`
+	ConfirmDangerZone bool     `json:"confirm_danger_zone,omitempty" jsonschema:"Set true only after explicit human confirmation for a danger-zone click/drag."`
+}
+
+// SequenceInput defines parameters for the desktop_sequence batch tool.
+type SequenceInput struct {
+	Steps             []SequenceStep `json:"steps" jsonschema:"Ordered list of 1..20 atomic actions to execute consecutively without intermediate screenshots."`
+	StepDelayMs       *int           `json:"step_delay_ms,omitempty" jsonschema:"Default delay in ms between consecutive steps (default 60, max 2000)."`
+	IncludeScreenshot *bool          `json:"include_screenshot,omitempty" jsonschema:"Include one final screenshot after the entire sequence stabilizes (default true)."`
+	Grid              *bool          `json:"grid,omitempty" jsonschema:"Overlay coordinate reference grid on the final screenshot."`
 }
 
 // ActionInput defines parameters for the desktop_action tool.
 type ActionInput struct {
-	Type              string   `json:"type" jsonschema:"Atomic action type: click, double_click, right_click, drag, scroll, key, type, or wait."`
+	Type              string   `json:"type" jsonschema:"Atomic action type: click, double_click, right_click, drag, scroll, key, type, wait, or activate."`
 	X                 *float64 `json:"x,omitempty" jsonschema:"Target X coordinate in the configured coord_scale."`
 	Y                 *float64 `json:"y,omitempty" jsonschema:"Target Y coordinate in the configured coord_scale."`
 	EndX              *float64 `json:"end_x,omitempty" jsonschema:"Drag end X coordinate in the configured coord_scale."`
@@ -85,10 +115,31 @@ type ActionInput struct {
 	Text              *string  `json:"text,omitempty" jsonschema:"Text to enter for type action (supports Chinese and terminal Ctrl+Shift+V)."`
 	Key               *string  `json:"key,omitempty" jsonschema:"Key combination for key action (e.g. ctrl+c, ctrl+shift+v, enter, esc, page_down)."`
 	DurationMs        *int     `json:"duration_ms,omitempty" jsonschema:"Wait duration in milliseconds for wait action (default 1000, max 10000)."`
+	WindowID          *uint32  `json:"window_id,omitempty" jsonschema:"Target window_id from desktop_windows for activate action."`
+	App               *string  `json:"app,omitempty" jsonschema:"Target app name, WM_CLASS, or title substring for activate action."`
 	Reason            string   `json:"reason,omitempty" jsonschema:"Brief description of intent for audit logging."`
 	IncludeScreenshot *bool    `json:"include_screenshot,omitempty" jsonschema:"Include post-action screenshot after UI stabilizes (default true)."`
 	Grid              *bool    `json:"grid,omitempty" jsonschema:"Overlay coordinate reference grid on the post-action screenshot."`
 	ConfirmDangerZone bool     `json:"confirm_danger_zone,omitempty" jsonschema:"Set true only after explicit human confirmation for a danger-zone click/drag (never bypasses blocked key combos)."`
+}
+
+// WindowsInput defines parameters for the desktop_windows tool.
+type WindowsInput struct {
+	Query *string `json:"query,omitempty" jsonschema:"Optional case-insensitive filter matched against title, wm_class, or wm_instance."`
+}
+
+type windowEntry struct {
+	x11.AppWindow
+	CoordBounds *windowBoundsMeta `json:"coord_bounds,omitempty"`
+}
+
+type windowsPayload struct {
+	Halted       bool           `json:"halted"`
+	HaltReason   string         `json:"halt_reason,omitempty"`
+	CoordScale   string         `json:"coord_scale"`
+	ActiveWindow x11.WindowInfo `json:"active_window"`
+	Count        int            `json:"count"`
+	Windows      []windowEntry  `json:"windows"`
 }
 
 type viewBounds struct {
@@ -113,28 +164,62 @@ type cursorMeta struct {
 	Y float64 `json:"y"`
 }
 
+type windowBoundsMeta struct {
+	X      float64 `json:"x"`
+	Y      float64 `json:"y"`
+	Width  float64 `json:"width"`
+	Height float64 `json:"height"`
+}
+
 type statePayload struct {
-	Halted       bool            `json:"halted"`
-	HaltReason   string          `json:"halt_reason,omitempty"`
-	CoordScale   string          `json:"coord_scale"`
-	Monitor      x11.Monitor     `json:"monitor"`
-	Cursor       cursorMeta      `json:"cursor"`
-	ActiveWindow x11.WindowInfo  `json:"active_window"`
-	Screenshot   *screenshotMeta `json:"screenshot,omitempty"`
+	Halted             bool              `json:"halted"`
+	HaltReason         string            `json:"halt_reason,omitempty"`
+	CoordScale         string            `json:"coord_scale"`
+	Monitor            x11.Monitor       `json:"monitor"`
+	Cursor             cursorMeta        `json:"cursor"`
+	ActiveWindow       x11.WindowInfo    `json:"active_window"`
+	ActiveWindowBounds *windowBoundsMeta `json:"active_window_bounds,omitempty"`
+	Screenshot         *screenshotMeta   `json:"screenshot,omitempty"`
 }
 
 type actionPayload struct {
-	Status        string          `json:"status"` // ok | blocked | needs_confirmation | loop_guard | halted
-	Outcome       string          `json:"outcome,omitempty"`
-	Reason        string          `json:"reason,omitempty"`
-	Hint          string          `json:"hint,omitempty"`
-	CoordScale    string          `json:"coord_scale"`
-	PrePostRatio  float64         `json:"pre_post_ratio,omitempty"`
-	WindowChanged bool            `json:"window_changed,omitempty"`
-	WaitMs        int64           `json:"wait_ms,omitempty"`
-	Cursor        cursorMeta      `json:"cursor"`
-	ActiveWindow  x11.WindowInfo  `json:"active_window"`
-	Screenshot    *screenshotMeta `json:"screenshot,omitempty"`
+	Status             string            `json:"status"` // ok | blocked | needs_confirmation | loop_guard | halted
+	Outcome            string            `json:"outcome,omitempty"`
+	Reason             string            `json:"reason,omitempty"`
+	Hint               string            `json:"hint,omitempty"`
+	CoordScale         string            `json:"coord_scale"`
+	PrePostRatio       float64           `json:"pre_post_ratio,omitempty"`
+	WindowChanged      bool              `json:"window_changed,omitempty"`
+	WaitMs             int64             `json:"wait_ms,omitempty"`
+	Cursor             cursorMeta        `json:"cursor"`
+	ActiveWindow       x11.WindowInfo    `json:"active_window"`
+	ActiveWindowBounds *windowBoundsMeta `json:"active_window_bounds,omitempty"`
+	Screenshot         *screenshotMeta   `json:"screenshot,omitempty"`
+}
+
+type sequenceStepResult struct {
+	Index  int    `json:"index"`
+	Action string `json:"action"`
+	Status string `json:"status"` // ok | blocked | needs_confirmation | halted | error
+	Reason string `json:"reason,omitempty"`
+}
+
+type sequencePayload struct {
+	Status             string               `json:"status"` // ok | blocked | needs_confirmation | halted
+	Outcome            string               `json:"outcome,omitempty"`
+	Reason             string               `json:"reason,omitempty"`
+	Hint               string               `json:"hint,omitempty"`
+	CoordScale         string               `json:"coord_scale"`
+	CompletedSteps     int                  `json:"completed_steps"`
+	TotalSteps         int                  `json:"total_steps"`
+	StepResults        []sequenceStepResult `json:"step_results"`
+	PrePostRatio       float64              `json:"pre_post_ratio,omitempty"`
+	WindowChanged      bool                 `json:"window_changed,omitempty"`
+	WaitMs             int64                `json:"wait_ms,omitempty"`
+	Cursor             cursorMeta           `json:"cursor"`
+	ActiveWindow       x11.WindowInfo       `json:"active_window"`
+	ActiveWindowBounds *windowBoundsMeta    `json:"active_window_bounds,omitempty"`
+	Screenshot         *screenshotMeta      `json:"screenshot,omitempty"`
 }
 
 type auditEntry struct {
@@ -323,7 +408,10 @@ func (s *Server) serverInstructions() string {
 	}
 	return fmt.Sprintf(
 		"Controls the local Linux X11 primary monitor (%dx%d). Coordinate scale: %s (%s). "+
-			"Always call desktop_state first to see the screen before acting. "+
+			"Efficiency rules: (1) Call desktop_state once at the start; do NOT call desktop_state again right after desktop_action or desktop_sequence because they already return the updated screenshot. "+
+			"(2) Prefer desktop_sequence to batch deterministic multi-step actions (e.g. [click input, type text, key enter]) in ONE tool call instead of separate turns. "+
+			"(3) When tiny UI details are unclear, use desktop_state with zoom_x/zoom_y/zoom_radius and grid=true. "+
+			"(4) Use desktop_windows to discover running UI apps/windows (including minimized ones) and focus them via an activate step (app or window_id); do not use shell/xdotool for window management. "+
 			"If emergency stop is triggered by the user, immediately stop all desktop actions and report to the user.",
 		mon.Width, mon.Height, s.cfg.CoordScale, coordHint,
 	)
@@ -336,8 +424,8 @@ func (s *Server) registerTools() {
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name: "desktop_state",
 		Description: fmt.Sprintf(
-			"Capture the current X11 primary monitor state (screenshot, active window, cursor, display bounds). "+
-				"Coordinates use coord_scale=%q. Supports optional grid overlay and zoom-crop.",
+			"Capture the current X11 primary monitor state (screenshot, active window + bounds, cursor, display bounds). "+
+				"Coordinates use coord_scale=%q. Only call when you need an initial view or a zoomed inspection (zoom_x/zoom_y/zoom_radius + grid=true); desktop_action/desktop_sequence already return post-action screenshots.",
 			s.cfg.CoordScale,
 		),
 		Annotations: &mcp.ToolAnnotations{
@@ -349,13 +437,27 @@ func (s *Server) registerTools() {
 		},
 	}, s.handleState)
 
+	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+		Name: "desktop_windows",
+		Description: "List running UI application windows known to the window manager (window_id, title, wm_class, pid, bounds, minimized, active). " +
+			"Includes minimized windows; excludes docks/panels/desktop. Use this to discover or locate apps without shell tools, then focus one with an activate action.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Desktop Windows",
+			ReadOnlyHint:    true,
+			IdempotentHint:  true,
+			DestructiveHint: &notDestructive,
+			OpenWorldHint:   &openWorld,
+		},
+	}, s.handleWindows)
+
 	destructive := true
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name: "desktop_action",
 		Description: fmt.Sprintf(
-			"Execute one atomic X11 desktop action (click, double_click, right_click, drag, scroll, key, type, wait), "+
-				"automatically wait for UI stability via two-stage frame diff, and return verification outcome plus optional screenshot. "+
-				"Coordinates use coord_scale=%q.",
+			"Execute one atomic X11 desktop action (click, double_click, right_click, drag, scroll, key, type, wait, activate), "+
+				"wait for UI stability, and return verification outcome plus updated screenshot. "+
+				"For 2+ deterministic consecutive steps (e.g. click + type + enter), prefer desktop_sequence. "+
+				"activate focuses/restores an existing window via app (WM_CLASS/title) or window_id from desktop_windows. Coordinates use coord_scale=%q.",
 			s.cfg.CoordScale,
 		),
 		Annotations: &mcp.ToolAnnotations{
@@ -365,6 +467,160 @@ func (s *Server) registerTools() {
 			OpenWorldHint:   &openWorld,
 		},
 	}, s.handleAction)
+
+	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+		Name: "desktop_sequence",
+		Description: fmt.Sprintf(
+			"Execute a batch of 1..20 atomic X11 actions consecutively in ONE round-trip (e.g. [click input, type text, key enter] or [activate app, click, type, key]) "+
+				"with safety checks on every step, no intermediate screenshots, and ONE final UI stabilization + screenshot at the end. "+
+				"Strongly preferred over multiple single desktop_action turns. Coordinates use coord_scale=%q.",
+			s.cfg.CoordScale,
+		),
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Desktop Action Sequence",
+			ReadOnlyHint:    false,
+			DestructiveHint: &destructive,
+			OpenWorldHint:   &openWorld,
+		},
+	}, s.handleSequence)
+}
+
+type windowManager interface {
+	ListWindows() ([]x11.AppWindow, error)
+	ActivateWindow(windowID uint32) error
+}
+
+func (s *Server) windowManager() (windowManager, error) {
+	wm, ok := s.deps.Env.(windowManager)
+	if !ok {
+		return nil, fmt.Errorf("window manager capabilities are not available in this environment")
+	}
+	return wm, nil
+}
+
+func (s *Server) handleWindows(ctx context.Context, _ *mcp.CallToolRequest, in WindowsInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	s.execMu.Lock()
+	defer s.execMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	wm, err := s.windowManager()
+	if err != nil {
+		return nil, nil, err
+	}
+	windows, err := wm.ListWindows()
+	if err != nil {
+		return nil, nil, fmt.Errorf("list windows: %w", err)
+	}
+
+	var q string
+	if in.Query != nil {
+		q = strings.ToLower(strings.TrimSpace(*in.Query))
+	}
+
+	mon := s.deps.Env.PrimaryMonitor()
+	encW, encH := x11.ScaledSize(mon.Width, mon.Height, s.cfg.MaxImageDim)
+	entries := make([]windowEntry, 0, len(windows))
+	for _, w := range windows {
+		if q != "" {
+			hay := strings.ToLower(w.Title + "\x00" + w.WMClass + "\x00" + w.Instance)
+			if !strings.Contains(hay, q) {
+				continue
+			}
+		}
+		entries = append(entries, windowEntry{
+			AppWindow:   w,
+			CoordBounds: s.formatWindowBounds(w.Bounds, mon, encW, encH),
+		})
+	}
+
+	active, _ := s.deps.Env.ActiveWindow()
+	halted, haltReason := s.IsHalted()
+	payload := windowsPayload{
+		Halted:       halted,
+		HaltReason:   haltReason,
+		CoordScale:   string(s.cfg.CoordScale),
+		ActiveWindow: active,
+		Count:        len(entries),
+		Windows:      entries,
+	}
+	s.writeAudit("desktop_windows", in, payload, start)
+	return buildToolResult(payload, nil, false), nil, nil
+}
+
+func (s *Server) executeAction(ctx context.Context, act action.Action, mon x11.Monitor, win x11.WindowInfo) error {
+	if act.Type == action.ActActivate {
+		return s.activateWindow(act)
+	}
+	return runtime.ExecuteAction(ctx, s.deps.Backend, s.deps.Text, act, mon, win)
+}
+
+func (s *Server) activateWindow(act action.Action) error {
+	wm, err := s.windowManager()
+	if err != nil {
+		return err
+	}
+	windows, err := wm.ListWindows()
+	if err != nil {
+		return fmt.Errorf("list windows: %w", err)
+	}
+	target, err := resolveTargetWindow(windows, act)
+	if err != nil {
+		return err
+	}
+	if err := wm.ActivateWindow(target.ID); err != nil {
+		return fmt.Errorf("activate window %q (0x%x): %w", target.WMClass, target.ID, err)
+	}
+	return nil
+}
+
+func resolveTargetWindow(windows []x11.AppWindow, act action.Action) (x11.AppWindow, error) {
+	if act.WindowID != nil && *act.WindowID != 0 {
+		for _, w := range windows {
+			if w.ID == *act.WindowID {
+				return w, nil
+			}
+		}
+		return x11.AppWindow{}, fmt.Errorf("window_id 0x%x not found among UI windows; call desktop_windows first", *act.WindowID)
+	}
+	if act.App == nil {
+		return x11.AppWindow{}, fmt.Errorf("activate action requires window_id or non-empty app")
+	}
+	q := strings.ToLower(strings.TrimSpace(*act.App))
+	best := -1
+	bestScore := 0
+	for i, w := range windows {
+		cls := strings.ToLower(w.WMClass)
+		inst := strings.ToLower(w.Instance)
+		title := strings.ToLower(w.Title)
+		score := 0
+		switch {
+		case cls == q || inst == q:
+			score = 4
+		case strings.Contains(cls, q) || strings.Contains(inst, q):
+			score = 3
+		case strings.Contains(title, q):
+			score = 2
+		}
+		if score == 0 {
+			continue
+		}
+		if score > bestScore || (score == bestScore && best >= 0 && windows[best].Minimized && !w.Minimized) {
+			best = i
+			bestScore = score
+		}
+	}
+	if best < 0 {
+		labels := make([]string, 0, len(windows))
+		for _, w := range windows {
+			labels = append(labels, fmt.Sprintf("%s(%s)", w.WMClass, w.Title))
+		}
+		return x11.AppWindow{}, fmt.Errorf("no UI window matches app %q; available: %s", q, strings.Join(labels, ", "))
+	}
+	return windows[best], nil
 }
 
 func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in StateInput) (*mcp.CallToolResult, any, error) {
@@ -379,23 +635,6 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 	halted, haltReason := s.IsHalted()
 	mon := s.deps.Env.PrimaryMonitor()
 	encW, encH := x11.ScaledSize(mon.Width, mon.Height, s.cfg.MaxImageDim)
-	cx, cy, err := s.deps.Env.CursorPos()
-	if err != nil {
-		return nil, nil, fmt.Errorf("query cursor: %w", err)
-	}
-	win, err := s.deps.Env.ActiveWindow()
-	if err != nil {
-		s.deps.Logger.Warn("active window query failed", "err", err)
-	}
-
-	payload := statePayload{
-		Halted:       halted,
-		HaltReason:   haltReason,
-		CoordScale:   string(s.cfg.CoordScale),
-		Monitor:      mon,
-		Cursor:       s.formatCursor(cx, cy, mon, encW, encH),
-		ActiveWindow: win,
-	}
 
 	includeImg := true
 	if in.IncludeScreenshot != nil {
@@ -406,13 +645,63 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 		useGrid = *in.Grid
 	}
 
+	// Resolve optional centered zoom into crop_x/y/w/h before capturing.
+	cropX, cropY, cropW, cropH, err := s.resolveCropOrZoom(in, encW, encH)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Run independent X11 queries concurrently (xgb.Conn is goroutine-safe).
+	var (
+		cx, cy    int
+		cursorErr error
+		win       x11.WindowInfo
+		winErr    error
+		frame     *image.RGBA
+		capErr    error
+		wg        sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		cx, cy, cursorErr = s.deps.Env.CursorPos()
+	}()
+	go func() {
+		defer wg.Done()
+		win, winErr = s.deps.Env.ActiveWindow()
+	}()
+	if includeImg {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			frame, capErr = s.deps.Env.CapturePrimary()
+		}()
+	}
+	wg.Wait()
+
+	if cursorErr != nil {
+		return nil, nil, fmt.Errorf("query cursor: %w", cursorErr)
+	}
+	if winErr != nil {
+		s.deps.Logger.Warn("active window query failed", "err", winErr)
+	}
+	if capErr != nil {
+		return nil, nil, fmt.Errorf("capture screen: %w", capErr)
+	}
+
+	payload := statePayload{
+		Halted:             halted,
+		HaltReason:         haltReason,
+		CoordScale:         string(s.cfg.CoordScale),
+		Monitor:            mon,
+		Cursor:             s.formatCursor(cx, cy, mon, encW, encH),
+		ActiveWindow:       win,
+		ActiveWindowBounds: s.formatWindowBounds(win.Bounds, mon, encW, encH),
+	}
+
 	var imgContent *mcp.ImageContent
 	if includeImg {
-		frame, err := s.deps.Env.CapturePrimary()
-		if err != nil {
-			return nil, nil, fmt.Errorf("capture screen: %w", err)
-		}
-		meta, ic, err := s.prepareScreenshot(frame, mon, useGrid, in.CropX, in.CropY, in.CropW, in.CropH, "state")
+		meta, ic, err := s.prepareScreenshot(frame, mon, useGrid, cropX, cropY, cropW, cropH, "state")
 		if err != nil {
 			return nil, nil, err
 		}
@@ -474,6 +763,8 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 		Text:       in.Text,
 		Key:        in.Key,
 		DurationMs: in.DurationMs,
+		WindowID:   in.WindowID,
+		App:        in.App,
 		Reason:     in.Reason,
 	}
 	if rawAct.Type == action.ActDone || rawAct.Type == action.ActFail {
@@ -578,7 +869,7 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 		actCancel(nil)
 	}()
 
-	if err := runtime.ExecuteAction(actCtx, s.deps.Backend, s.deps.Text, act, mon, win); err != nil {
+	if err := s.executeAction(actCtx, act, mon, win); err != nil {
 		if halted, reason := s.IsHalted(); halted || errors.Is(context.Cause(actCtx), runtime.ErrEmergencyStop) {
 			payload := actionPayload{
 				Status:     "halted",
@@ -664,6 +955,7 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 	endCX, endCY, _ := s.deps.Env.CursorPos()
 	payload.Cursor = s.formatCursor(endCX, endCY, mon, encW, encH)
 	payload.ActiveWindow = postWin
+	payload.ActiveWindowBounds = s.formatWindowBounds(postWin.Bounds, mon, encW, encH)
 
 	includeImg := true
 	if in.IncludeScreenshot != nil {
@@ -686,6 +978,401 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 
 	s.writeAudit("desktop_action", in, payload, start)
 	return buildToolResult(payload, imgContent, false), nil, nil
+}
+
+func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in SequenceInput) (*mcp.CallToolResult, any, error) {
+	start := time.Now()
+	s.execMu.Lock()
+	defer s.execMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if len(in.Steps) == 0 {
+		return nil, nil, fmt.Errorf("desktop_sequence requires at least 1 step")
+	}
+	if len(in.Steps) > 20 {
+		return nil, nil, fmt.Errorf("desktop_sequence supports at most 20 steps, got %d", len(in.Steps))
+	}
+
+	if halted, reason := s.IsHalted(); halted {
+		msg := fmt.Sprintf("EMERGENCY STOP ACTIVE (%s). Desktop control is permanently locked for this session; stop all actions and report to the user.", reason)
+		payload := sequencePayload{
+			Status:     "halted",
+			Reason:     msg,
+			CoordScale: string(s.cfg.CoordScale),
+			TotalSteps: len(in.Steps),
+		}
+		s.writeAudit("desktop_sequence", in, payload, start)
+		return buildToolResult(payload, nil, true), nil, nil
+	}
+
+	defaultStepDelay := 60 * time.Millisecond
+	if in.StepDelayMs != nil {
+		if *in.StepDelayMs < 0 || *in.StepDelayMs > 2000 {
+			return nil, nil, fmt.Errorf("step_delay_ms must be in [0, 2000], got %d", *in.StepDelayMs)
+		}
+		defaultStepDelay = time.Duration(*in.StepDelayMs) * time.Millisecond
+	}
+
+	mon := s.deps.Env.PrimaryMonitor()
+	encW, encH := x11.ScaledSize(mon.Width, mon.Height, s.cfg.MaxImageDim)
+
+	// Pre-validate and normalize every step before executing anything.
+	normalized := make([]action.Action, len(in.Steps))
+	for i, st := range in.Steps {
+		if st.DelayMs != nil && (*st.DelayMs < 0 || *st.DelayMs > 5000) {
+			return nil, nil, fmt.Errorf("step %d delay_ms must be in [0, 5000], got %d", i, *st.DelayMs)
+		}
+		rawAct := action.Action{
+			Type:       action.ActionType(st.Type),
+			X:          st.X,
+			Y:          st.Y,
+			EndX:       st.EndX,
+			EndY:       st.EndY,
+			DX:         st.DX,
+			DY:         st.DY,
+			Text:       st.Text,
+			Key:        st.Key,
+			DurationMs: st.DurationMs,
+			WindowID:   st.WindowID,
+			App:        st.App,
+			Reason:     st.Reason,
+		}
+		if rawAct.Type == action.ActDone || rawAct.Type == action.ActFail {
+			return nil, nil, fmt.Errorf("step %d action type %q is not executable via desktop_sequence", i, rawAct.Type)
+		}
+		act, err := action.NormalizeAndValidate(rawAct, s.cfg.CoordScale, encW, encH)
+		if err != nil {
+			return nil, nil, fmt.Errorf("step %d invalid: %w", i, err)
+		}
+		normalized[i] = act
+	}
+
+	// Capture initial cursor, window, and preFrame concurrently.
+	var (
+		cx, cy    int
+		cursorErr error
+		preWin    x11.WindowInfo
+		preFrame  *image.RGBA
+		capErr    error
+		wg        sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		cx, cy, cursorErr = s.deps.Env.CursorPos()
+	}()
+	go func() {
+		defer wg.Done()
+		preWin, _ = s.deps.Env.ActiveWindow()
+	}()
+	go func() {
+		defer wg.Done()
+		preFrame, capErr = s.deps.Env.CapturePrimary()
+	}()
+	wg.Wait()
+
+	if cursorErr != nil {
+		return nil, nil, fmt.Errorf("query cursor: %w", cursorErr)
+	}
+	if capErr != nil {
+		return nil, nil, fmt.Errorf("capture pre-sequence frame: %w", capErr)
+	}
+	if err := s.deps.Safety.CheckFailSafe(cx, cy, mon); err != nil {
+		s.TriggerEmergencyStop(err.Error())
+		payload := sequencePayload{
+			Status:     "halted",
+			Reason:     fmt.Sprintf("EMERGENCY STOP ACTIVE (%v). Stop all actions and report to the user.", err),
+			CoordScale: string(s.cfg.CoordScale),
+			TotalSteps: len(in.Steps),
+			Cursor:     s.formatCursor(cx, cy, mon, encW, encH),
+		}
+		s.writeAudit("desktop_sequence", in, payload, start)
+		return buildToolResult(payload, nil, true), nil, nil
+	}
+
+	seqTimeout := max(s.cfg.ActionTimeout, time.Duration(len(in.Steps))*5*time.Second)
+	if seqTimeout > 60*time.Second {
+		seqTimeout = 60 * time.Second
+	}
+	actCtx, actCancel := context.WithCancelCause(ctx)
+	timer := time.AfterFunc(seqTimeout, func() {
+		actCancel(context.DeadlineExceeded)
+	})
+	defer timer.Stop()
+
+	s.haltMu.Lock()
+	if s.halted {
+		reason := s.haltReason
+		s.haltMu.Unlock()
+		actCancel(nil)
+		payload := sequencePayload{
+			Status:     "halted",
+			Reason:     fmt.Sprintf("EMERGENCY STOP ACTIVE (%s). Stop all actions and report to the user.", reason),
+			CoordScale: string(s.cfg.CoordScale),
+			TotalSteps: len(in.Steps),
+		}
+		s.writeAudit("desktop_sequence", in, payload, start)
+		return buildToolResult(payload, nil, true), nil, nil
+	}
+	s.activeCancel = actCancel
+	s.haltMu.Unlock()
+
+	defer func() {
+		s.haltMu.Lock()
+		s.activeCancel = nil
+		s.haltMu.Unlock()
+		actCancel(nil)
+	}()
+
+	results := make([]sequenceStepResult, 0, len(normalized))
+	payload := sequencePayload{
+		Status:     "ok",
+		CoordScale: string(s.cfg.CoordScale),
+		TotalSteps: len(normalized),
+	}
+
+	curWin := preWin
+	var lastExecuted action.Action
+	hasExecuted := false
+
+	for i, act := range normalized {
+		if halted, reason := s.IsHalted(); halted {
+			payload.Status = "halted"
+			payload.Reason = fmt.Sprintf("EMERGENCY STOP ACTIVE at step %d (%s). Stop all actions and report to the user.", i, reason)
+			results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "halted", Reason: reason})
+			break
+		}
+		if curCX, curCY, err := s.deps.Env.CursorPos(); err == nil {
+			if err := s.deps.Safety.CheckFailSafe(curCX, curCY, mon); err != nil {
+				s.TriggerEmergencyStop(err.Error())
+				payload.Status = "halted"
+				payload.Reason = fmt.Sprintf("EMERGENCY STOP ACTIVE at step %d (%v). Stop all actions and report to the user.", i, err)
+				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "halted", Reason: err.Error()})
+				break
+			}
+		}
+
+		gate := s.deps.Safety.Evaluate(act)
+		switch gate.Verdict {
+		case runtime.VerdictBlock:
+			payload.Status = "blocked"
+			payload.Reason = fmt.Sprintf("step %d blocked: %s", i, gate.Reason)
+			payload.Hint = "This step is permanently blocked by safety policy. Do not retry it; choose a safe alternative."
+			results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "blocked", Reason: gate.Reason})
+			goto finalize
+		case runtime.VerdictConfirm:
+			if s.cfg.AutoDenyHigh {
+				payload.Status = "blocked"
+				payload.Reason = fmt.Sprintf("step %d auto-denied: %s", i, gate.Reason)
+				payload.Hint = "Danger-zone actions are disabled in this session."
+				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "blocked", Reason: gate.Reason})
+				goto finalize
+			}
+			if !in.Steps[i].ConfirmDangerZone {
+				payload.Status = "needs_confirmation"
+				payload.Reason = fmt.Sprintf("step %d requires confirmation: %s", i, gate.Reason)
+				payload.Hint = "Ask the human user for explicit confirmation before retrying with confirm_danger_zone=true on that step."
+				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "needs_confirmation", Reason: gate.Reason})
+				goto finalize
+			}
+		}
+
+		// Refresh active window before text typing so terminal shortcut detection sees any focus switch from prior steps.
+		if act.Type == action.ActType && i > 0 {
+			if w, err := s.deps.Env.ActiveWindow(); err == nil {
+				curWin = w
+			}
+		}
+
+		if err := s.executeAction(actCtx, act, mon, curWin); err != nil {
+			if halted, reason := s.IsHalted(); halted || errors.Is(context.Cause(actCtx), runtime.ErrEmergencyStop) {
+				payload.Status = "halted"
+				payload.Reason = fmt.Sprintf("EMERGENCY STOP TRIGGERED at step %d (%s). Stop all actions and report to the user.", i, reason)
+				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "halted", Reason: reason})
+				break
+			}
+			return nil, nil, fmt.Errorf("execute sequence step %d (%s): %w", i, act.Type, err)
+		}
+
+		hasExecuted = true
+		lastExecuted = act
+		payload.CompletedSteps++
+		results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "ok"})
+		if act.Type == action.ActActivate {
+			if w, err := s.deps.Env.ActiveWindow(); err == nil {
+				curWin = w
+			}
+		}
+
+		if i < len(normalized)-1 && act.Type != action.ActWait {
+			delay := defaultStepDelay
+			if in.Steps[i].DelayMs != nil {
+				delay = time.Duration(*in.Steps[i].DelayMs) * time.Millisecond
+			}
+			if delay > 0 {
+				t := time.NewTimer(delay)
+				select {
+				case <-actCtx.Done():
+					t.Stop()
+					if halted, reason := s.IsHalted(); halted || errors.Is(context.Cause(actCtx), runtime.ErrEmergencyStop) {
+						payload.Status = "halted"
+						payload.Reason = fmt.Sprintf("EMERGENCY STOP TRIGGERED after step %d (%s). Stop all actions and report to the user.", i, reason)
+						goto finalize
+					}
+					return nil, nil, context.Cause(actCtx)
+				case <-t.C:
+				}
+			}
+		}
+	}
+
+finalize:
+	payload.StepResults = results
+	if payload.Status == "halted" {
+		s.writeAudit("desktop_sequence", in, payload, start)
+		return buildToolResult(payload, nil, true), nil, nil
+	}
+
+	var postFrame *image.RGBA
+	postWin := curWin
+	if hasExecuted {
+		if lastExecuted.Type == action.ActWait {
+			payload.Outcome = "waited"
+			postFrame, _ = s.deps.Env.CapturePrimary()
+			postWin, _ = s.deps.Env.ActiveWindow()
+		} else {
+			postCX, postCY, _ := s.deps.Env.CursorPos()
+			waitRes, err := s.deps.Waiter.WaitAfterAction(
+				actCtx,
+				preFrame,
+				preWin,
+				lastExecuted,
+				postCX-mon.X,
+				postCY-mon.Y,
+				func() (*image.RGBA, x11.WindowInfo, error) {
+					f, err := s.deps.Env.CapturePrimary()
+					if err != nil {
+						return nil, x11.WindowInfo{}, err
+					}
+					w, _ := s.deps.Env.ActiveWindow()
+					return f, w, nil
+				},
+			)
+			if err != nil {
+				if halted, reason := s.IsHalted(); halted || errors.Is(context.Cause(actCtx), runtime.ErrEmergencyStop) {
+					payload.Status = "halted"
+					payload.Reason = fmt.Sprintf("EMERGENCY STOP TRIGGERED during verification (%s). Stop all actions and report to the user.", reason)
+					s.writeAudit("desktop_sequence", in, payload, start)
+					return buildToolResult(payload, nil, true), nil, nil
+				}
+				return nil, nil, fmt.Errorf("wait after sequence: %w", err)
+			}
+			postFrame = waitRes.PostFrame
+			postWin = waitRes.PostWindow
+			payload.Outcome = string(waitRes.Outcome)
+			payload.PrePostRatio = waitRes.PrePostRatio
+			payload.WindowChanged = waitRes.WindowChanged
+			payload.WaitMs = waitRes.ElapsedMs
+
+			if waitRes.Outcome != runtime.OutcomeUnchanged {
+				s.consecutiveUnchanged = 0
+				s.lastUnchangedSig = ""
+				s.sameUnchangedCount = 0
+			}
+		}
+	} else {
+		postFrame = preFrame
+		postWin = preWin
+	}
+
+	endCX, endCY, _ := s.deps.Env.CursorPos()
+	payload.Cursor = s.formatCursor(endCX, endCY, mon, encW, encH)
+	payload.ActiveWindow = postWin
+	payload.ActiveWindowBounds = s.formatWindowBounds(postWin.Bounds, mon, encW, encH)
+
+	includeImg := true
+	if in.IncludeScreenshot != nil {
+		includeImg = *in.IncludeScreenshot
+	}
+	useGrid := s.cfg.GridOverlay
+	if in.Grid != nil {
+		useGrid = *in.Grid
+	}
+
+	var imgContent *mcp.ImageContent
+	if includeImg && postFrame != nil {
+		meta, ic, err := s.prepareScreenshot(postFrame, mon, useGrid, nil, nil, nil, nil, "sequence")
+		if err != nil {
+			return nil, nil, err
+		}
+		payload.Screenshot = meta
+		imgContent = ic
+	}
+
+	s.writeAudit("desktop_sequence", in, payload, start)
+	return buildToolResult(payload, imgContent, false), nil, nil
+}
+
+func (s *Server) resolveCropOrZoom(in StateInput, encW, encH int) (cropX, cropY, cropW, cropH *float64, err error) {
+	hasZoom := in.ZoomX != nil || in.ZoomY != nil || in.ZoomRadius != nil
+	hasCrop := in.CropX != nil || in.CropY != nil || in.CropW != nil || in.CropH != nil
+	if hasZoom && hasCrop {
+		return nil, nil, nil, nil, fmt.Errorf("cannot combine zoom_* and crop_* parameters in the same desktop_state call")
+	}
+	if !hasZoom {
+		return in.CropX, in.CropY, in.CropW, in.CropH, nil
+	}
+	if in.ZoomX == nil || in.ZoomY == nil {
+		return nil, nil, nil, nil, fmt.Errorf("zoom requires both zoom_x and zoom_y")
+	}
+
+	radius := 150.0
+	switch s.cfg.CoordScale {
+	case action.ScaleNormalized1:
+		radius = 0.15
+	case action.ScalePixel:
+		radius = 150.0
+	}
+	if in.ZoomRadius != nil {
+		if *in.ZoomRadius <= 0 {
+			return nil, nil, nil, nil, fmt.Errorf("zoom_radius must be positive")
+		}
+		radius = *in.ZoomRadius
+	}
+
+	x := *in.ZoomX - radius
+	y := *in.ZoomY - radius
+	w := radius * 2
+	h := radius * 2
+	return &x, &y, &w, &h, nil
+}
+
+func (s *Server) formatWindowBounds(wb *x11.WindowBounds, mon x11.Monitor, encW, encH int) *windowBoundsMeta {
+	if wb == nil || mon.Width <= 1 || mon.Height <= 1 {
+		return nil
+	}
+	topLeft := s.formatCursor(wb.X, wb.Y, mon, encW, encH)
+	botRight := s.formatCursor(wb.X+wb.Width-1, wb.Y+wb.Height-1, mon, encW, encH)
+	w := botRight.X - topLeft.X
+	h := botRight.Y - topLeft.Y
+	if w < 0 {
+		w = 0
+	}
+	if h < 0 {
+		h = 0
+	}
+	if s.cfg.CoordScale == action.ScaleNormalized1 {
+		w = math.Round(w*10000) / 10000
+		h = math.Round(h*10000) / 10000
+	}
+	return &windowBoundsMeta{
+		X:      topLeft.X,
+		Y:      topLeft.Y,
+		Width:  w,
+		Height: h,
+	}
 }
 
 func (s *Server) prepareScreenshot(

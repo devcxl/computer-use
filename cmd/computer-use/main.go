@@ -397,11 +397,12 @@ func cmdMCP(args []string) error {
 	fs.SetOutput(os.Stderr)
 	display := fs.String("display", "", "X11 display (default: $DISPLAY)")
 	coordScale := fs.String("coord-scale", envOr("CU_COORD_SCALE", string(action.ScaleGrid1000)), "grid_1000 | pixel | normalized_1")
-	maxDim := fs.Int("max-dim", 1024, "max screenshot dimension for MCP responses")
+	maxDim := fs.Int("max-dim", 896, "max screenshot dimension for MCP responses")
 	imgFormat := fs.String("image-format", envOr("CU_IMAGE_FORMAT", "jpeg"), "jpeg | png")
-	jpegQuality := fs.Int("jpeg-quality", 80, "JPEG quality 1-100")
+	jpegQuality := fs.Int("jpeg-quality", 68, "JPEG quality 1-100")
 	imageMode := fs.String("image-mode", mcpserver.ImageModeInline, "inline (MCP ImageContent) | file (temp file path)")
-	grid := fs.Bool("grid", false, "overlay 10x10 coordinate reference grid on screenshots by default")
+	grid := fs.Bool("grid", false, "overlay coordinate reference grid on screenshots by default")
+	preserveClipboard := fs.Bool("preserve-clipboard", false, "backup and restore clipboard on type action (adds ~250ms per type)")
 	hotkey := fs.String("hotkey", envOr("CU_HOTKEY", "super+f12"), "emergency stop hotkey (empty to disable)")
 	autoDenyHigh := fs.Bool("auto-deny-high", false, "strictly block danger-zone actions even with confirm_danger_zone=true")
 	logDir := fs.String("log-dir", "", "optional directory for MCP session.jsonl audit log")
@@ -423,6 +424,9 @@ func cmdMCP(args []string) error {
 
 	safetyCfg := buildSafetyConfig(*hotkey, *autoDenyHigh)
 
+	textInj := input.NewClipboardTextInjector(backend, input.NewXselClipboardForDisplay(*display))
+	textInj.PreserveClipboard = *preserveClipboard
+
 	srv, err := mcpserver.New(mcpserver.Config{
 		CoordScale:   action.CoordScale(*coordScale),
 		MaxImageDim:  *maxDim,
@@ -435,7 +439,7 @@ func cmdMCP(args []string) error {
 	}, mcpserver.Dependencies{
 		Env:     conn,
 		Backend: backend,
-		Text:    input.NewClipboardTextInjector(backend, input.NewXselClipboardForDisplay(*display)),
+		Text:    textInj,
 		Safety:  runtime.NewSafetyGate(safetyCfg, nil, nil),
 		Waiter:  runtime.NewWaiter(runtime.DefaultWaitConfig()),
 		Logger:  logger,
