@@ -10,6 +10,9 @@ hero:
       text: 快速开始
       link: /guide/getting-started
     - theme: alt
+      text: MCP 外部 Agent 接入
+      link: /guide/mcp
+    - theme: alt
       text: 配置指南
       link: /guide/configuration
     - theme: alt

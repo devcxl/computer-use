@@ -11,6 +11,7 @@ export default defineConfig({
     nav: [
       { text: '首页', link: '/' },
       { text: '使用指南', link: '/guide/getting-started' },
+      { text: 'MCP 接入', link: '/guide/mcp' },
       { text: '配置指南', link: '/guide/configuration' },
       { text: '安全机制', link: '/guide/safety' },
       { text: '架构设计', link: '/guide/architecture' }
@@ -21,6 +22,7 @@ export default defineConfig({
         text: '入门与使用',
         items: [
           { text: '快速开始与使用指南', link: '/guide/getting-started' },
+          { text: 'MCP 模式（外部 Agent 接入）', link: '/guide/mcp' },
           { text: '配置指南（云端 VLM / 参数）', link: '/guide/configuration' }
         ]
       },

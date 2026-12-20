@@ -20,7 +20,8 @@
 | 图像缩放与帧差 | **`golang.org/x/image/draw`** + 标准库 `image/jpeg` | 缩放用标准扩展库；双阶段帧差直接遍历 `image.RGBA` 字节切片，毫秒级完成 |
 | 剪贴板 | 系统 **`xsel`**（已安装，`-b -i` / `-b -o`） | 托管 X11 Selection，规避手写 Selection 守护进程与管道阻塞 |
 | 云端 VLM 客户端 | 标准库 **`net/http`** + **`encoding/json`** | 直接调用 OpenAI 兼容 Chat Completions 接口，复用 Keep-Alive 连接，无需重型 SDK |
-| CLI 与审计日志 | 标准库 **`flag`** + **`log/slog`** | 命令行入口 + JSONL 结构化轨迹落盘 |
+| CLI 与审计日志 | 标准库 **`flag`** + **`log/slog`** | 命令行入口（`probe`/`smoke`/`run`/`mcp`）+ JSONL 结构化轨迹落盘 |
+| MCP 服务层 | **`github.com/modelcontextprotocol/go-sdk/mcp`** | 标准 `stdio` MCP Server，向外部 Agent 暴露 `desktop_state` 与 `desktop_action` |
 | 按需内核输入（M5） | 纯 Go `syscall`/`unix` ioctl 写 `/dev/uinput` | 仅在实测遇到 XTEST 被屏蔽时启用 |
 
 ## 3. 总体架构
@@ -67,10 +68,14 @@ computer-use/
 └── internal/
     ├── x11/
     │   ├── conn.go         # 单一 xgb.Conn、EWMH Atom 缓存、键盘映射表
-    │   ├── capture.go      # 目标显示器截屏（XShm/GetImage）、缩放与坐标元信息
+    │   ├── capture.go      # 目标显示器截屏（GetImage）、缩放与坐标元信息
+    │   ├── overlay.go      # 可选 10x10 坐标刻度网格叠加与局部裁剪放大
     │   ├── window.go       # 活动窗口 ID/标题/WM_CLASS 与光标查询
     │   ├── xtest.go        # InputBackend 的 XTEST 实现
     │   └── hotkey.go       # QueryKeymap + QueryPointer 独立急停监听（M3）
+    ├── mcpserver/
+    │   ├── server.go       # stdio MCP Server（desktop_state / desktop_action / 急停熔断 / 串行锁）
+    │   └── server_test.go  # 基于 InMemoryTransports 的端到端竞态单测
     ├── input/
     │   ├── backend.go      # InputBackend 接口（纯底层鼠键）
     │   ├── keys.go         # Canonical 键名规范、别名归一化与 X11 keysym 映射

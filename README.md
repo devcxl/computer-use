@@ -6,6 +6,7 @@
 
 - 完整设计稿：[DESIGN.md](./DESIGN.md)
 - 使用指南：[docs/guide/getting-started.md](./docs/guide/getting-started.md)
+- MCP 模式接入指南：[docs/guide/mcp.md](./docs/guide/mcp.md)
 - 配置指南：[docs/guide/configuration.md](./docs/guide/configuration.md)
 - 安全护栏与急停：[docs/guide/safety.md](./docs/guide/safety.md)
 - 架构与实现原理：[docs/guide/architecture.md](./docs/guide/architecture.md)
@@ -40,7 +41,10 @@ CGO_ENABLED=0 go build -o bin/computer-use ./cmd/computer-use
 # 2. M1 端到端冒烟（隔离终端 + 中英文粘贴 + 双阶段帧差校验 + 日志落盘）
 ./bin/computer-use smoke -keep-terminal
 
-# 3. 云端 VLM 自动化运行
+# 3. MCP 模式（供外部 Agent 如 Claude Code / Cursor / Antigravity 调用）
+./bin/computer-use mcp -coord-scale grid_1000 -max-dim 1024
+
+# 4. 独立运行云端 VLM 循环
 export CU_BASE_URL="https://dashscope.aliyuncs.com/compatible-mode/v1"
 export CU_API_KEY="sk-..."
 export CU_MODEL="qwen-vl-max"
