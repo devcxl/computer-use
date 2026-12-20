@@ -22,13 +22,17 @@ const (
 	ActType        ActionType = "type"
 	ActWait        ActionType = "wait"
 	ActActivate    ActionType = "activate"
+	ActClickText   ActionType = "click_text"
+	ActWaitForText ActionType = "wait_for_text"
 	ActDone        ActionType = "done"
 	ActFail        ActionType = "fail"
 )
 
 const (
-	DefaultWaitMs = 1000
-	MaxWaitMs     = 10000
+	DefaultWaitMs        = 1000
+	MaxWaitMs            = 10000
+	DefaultWaitForTextMs = 5000
+	MaxWaitForTextMs     = 30000
 )
 
 // CoordScale specifies the coordinate space produced by a VLM.
@@ -54,6 +58,14 @@ type Action struct {
 	DurationMs *int       `json:"duration_ms,omitempty"`
 	WindowID   *uint32    `json:"window_id,omitempty"`
 	App        *string    `json:"app,omitempty"`
+	MatchMode  string     `json:"match_mode,omitempty"`
+	Scope      string     `json:"scope,omitempty"`
+	Region     string     `json:"region,omitempty"`
+	Occurrence *int       `json:"occurrence,omitempty"`
+	OffsetX    *float64   `json:"offset_x,omitempty"`
+	OffsetY    *float64   `json:"offset_y,omitempty"`
+	Button     string     `json:"button,omitempty"`
+	TimeoutMs  *int       `json:"timeout_ms,omitempty"`
 	Thought    string     `json:"thought,omitempty"`
 	Reason     string     `json:"reason,omitempty"`
 }
@@ -94,6 +106,10 @@ func NormalizeAndValidate(act Action, scale CoordScale, imgW, imgH int) (Action,
 	if act.Type == ActWait && act.DurationMs == nil {
 		d := DefaultWaitMs
 		act.DurationMs = &d
+	}
+	if act.Type == ActWaitForText && act.TimeoutMs == nil {
+		d := DefaultWaitForTextMs
+		act.TimeoutMs = &d
 	}
 
 	if err := act.Validate(); err != nil {
@@ -171,7 +187,7 @@ func (a *Action) normalizeCoords(scale CoordScale, imgW, imgH int) error {
 
 	switch scale {
 	case ScaleGrid1000:
-		for _, p := range []*float64{a.X, a.Y, a.EndX, a.EndY} {
+		for _, p := range []*float64{a.X, a.Y, a.EndX, a.EndY, a.OffsetX, a.OffsetY} {
 			if err := scaleVal(p, 1000.0); err != nil {
 				return err
 			}
@@ -180,17 +196,15 @@ func (a *Action) normalizeCoords(scale CoordScale, imgW, imgH int) error {
 		if imgW <= 0 || imgH <= 0 {
 			return fmt.Errorf("pixel coord_scale requires positive image dimensions (%dx%d)", imgW, imgH)
 		}
-		if err := scaleVal(a.X, float64(imgW)); err != nil {
-			return err
+		for _, p := range []*float64{a.X, a.EndX, a.OffsetX} {
+			if err := scaleVal(p, float64(imgW)); err != nil {
+				return err
+			}
 		}
-		if err := scaleVal(a.EndX, float64(imgW)); err != nil {
-			return err
-		}
-		if err := scaleVal(a.Y, float64(imgH)); err != nil {
-			return err
-		}
-		if err := scaleVal(a.EndY, float64(imgH)); err != nil {
-			return err
+		for _, p := range []*float64{a.Y, a.EndY, a.OffsetY} {
+			if err := scaleVal(p, float64(imgH)); err != nil {
+				return err
+			}
 		}
 	default:
 		return fmt.Errorf("unknown coord_scale %q", scale)
@@ -278,6 +292,53 @@ func (a *Action) Validate() error {
 		}
 		return nil
 
+	case ActClickText, ActWaitForText:
+		if a.Text == nil || strings.TrimSpace(*a.Text) == "" {
+			return fmt.Errorf("%s requires non-empty text", a.Type)
+		}
+		if a.MatchMode != "" {
+			a.MatchMode = strings.ToLower(strings.TrimSpace(a.MatchMode))
+			if a.MatchMode != "exact" && a.MatchMode != "contains" {
+				return fmt.Errorf("%s invalid match_mode %q (want exact or contains)", a.Type, a.MatchMode)
+			}
+		}
+		if a.Scope != "" {
+			a.Scope = strings.ToLower(strings.TrimSpace(a.Scope))
+			if a.Scope != "window" && a.Scope != "screen" {
+				return fmt.Errorf("%s invalid scope %q (want window or screen)", a.Type, a.Scope)
+			}
+		}
+		if a.Region != "" {
+			a.Region = strings.ToLower(strings.TrimSpace(a.Region))
+			switch a.Region {
+			case "top", "bottom", "left", "right", "center":
+			default:
+				return fmt.Errorf("%s invalid region %q", a.Type, a.Region)
+			}
+		}
+		if a.Type == ActClickText {
+			if a.Button != "" {
+				a.Button = strings.ToLower(strings.TrimSpace(a.Button))
+				if a.Button != "left" && a.Button != "double" && a.Button != "right" {
+					return fmt.Errorf("click_text invalid button %q (want left, double, or right)", a.Button)
+				}
+			}
+			for _, off := range []*float64{a.OffsetX, a.OffsetY} {
+				if off != nil && (math.IsNaN(*off) || math.IsInf(*off, 0) || *off < -1 || *off > 1) {
+					return fmt.Errorf("click_text offset out of normalized bounds [-1,1]: %v", *off)
+				}
+			}
+		} else {
+			if a.TimeoutMs == nil {
+				d := DefaultWaitForTextMs
+				a.TimeoutMs = &d
+			}
+			if *a.TimeoutMs <= 0 || *a.TimeoutMs > MaxWaitForTextMs {
+				return fmt.Errorf("wait_for_text timeout_ms must be in (0, %d], got %d", MaxWaitForTextMs, *a.TimeoutMs)
+			}
+		}
+		return nil
+
 	case ActDone, ActFail:
 		return nil
 
@@ -335,6 +396,12 @@ func (a Action) Signature() string {
 	}
 	if a.WindowID != nil && *a.WindowID != 0 {
 		fmt.Fprintf(&b, "#0x%x", *a.WindowID)
+	}
+	if a.Region != "" {
+		fmt.Fprintf(&b, ":region=%s", a.Region)
+	}
+	if a.Occurrence != nil {
+		fmt.Fprintf(&b, ":occ=%d", *a.Occurrence)
 	}
 	return b.String()
 }

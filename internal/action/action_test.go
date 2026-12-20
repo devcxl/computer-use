@@ -101,3 +101,28 @@ func TestNormToScreen(t *testing.T) {
 		t.Fatalf("center got (%d,%d), want (960,540)", px, py)
 	}
 }
+
+func TestClickTextAndWaitForTextValidation(t *testing.T) {
+	act, err := ParseJSON(`{"type":"click_text","text":"标题","region":"bottom","offset_x":100,"offset_y":-20,"button":"double"}`, ScaleGrid1000, 0, 0)
+	if err != nil {
+		t.Fatalf("ParseJSON click_text failed: %v", err)
+	}
+	if act.Type != ActClickText || math.Abs(*act.OffsetX-0.1) > 1e-6 || math.Abs(*act.OffsetY-(-0.02)) > 1e-6 {
+		t.Fatalf("unexpected click_text action: %+v", act)
+	}
+
+	wt, err := ParseJSON(`{"type":"wait_for_text","text":"发布成功"}`, ScaleGrid1000, 0, 0)
+	if err != nil {
+		t.Fatalf("ParseJSON wait_for_text failed: %v", err)
+	}
+	if *wt.TimeoutMs != DefaultWaitForTextMs {
+		t.Fatalf("expected default timeout %d, got %d", DefaultWaitForTextMs, *wt.TimeoutMs)
+	}
+
+	if _, err := ParseJSON(`{"type":"click_text","text":"ok","region":"invalid"}`, ScaleGrid1000, 0, 0); err == nil {
+		t.Fatalf("expected error for invalid region")
+	}
+	if _, err := ParseJSON(`{"type":"wait_for_text","text":"ok","timeout_ms":99999}`, ScaleGrid1000, 0, 0); err == nil {
+		t.Fatalf("expected error for excessive timeout_ms")
+	}
+}
