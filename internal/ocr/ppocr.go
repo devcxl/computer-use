@@ -38,7 +38,7 @@ func DefaultPPOCRConfig() PPOCRConfig {
 		ModelDir:        DefaultModelDir(),
 		UseCUDA:         true,
 		MinScore:        0.65,
-		DetLimitSide:    960,
+		DetLimitSide:    1280,
 		DetThresh:       0.3,
 		DetBoxThresh:    0.5,
 		UnclipRatio:     1.6,
@@ -162,8 +162,18 @@ func (e *PPOCREngine) Close() error {
 	return err2
 }
 
-// Recognize detects and recognizes text regions in img.
+// Recognize detects and recognizes text regions in img using the configured DetLimitSide.
 func (e *PPOCREngine) Recognize(ctx context.Context, img *image.RGBA) (Result, error) {
+	return e.recognize(ctx, img, e.cfg.DetLimitSide, !e.cfg.DisableCache)
+}
+
+// RecognizeWithLimit runs OCR with an explicit detection side-length limit (e.g. 1600 for
+// dense 2K pages or 0 for native 1:1 cropped regions) bypassing the default-resolution cache.
+func (e *PPOCREngine) RecognizeWithLimit(ctx context.Context, img *image.RGBA, limitSide int) (Result, error) {
+	return e.recognize(ctx, img, limitSide, false)
+}
+
+func (e *PPOCREngine) recognize(ctx context.Context, img *image.RGBA, limitSide int, useCache bool) (Result, error) {
 	if img == nil {
 		return Result{}, fmt.Errorf("nil image for ocr")
 	}
@@ -171,7 +181,7 @@ func (e *PPOCREngine) Recognize(ctx context.Context, img *image.RGBA) (Result, e
 		return Result{}, err
 	}
 
-	if !e.cfg.DisableCache {
+	if useCache {
 		e.cacheMu.Lock()
 		if e.lastFrame != nil && time.Since(e.lastAt) < e.cfg.CacheTTL {
 			if frameDiffRatio(e.lastFrame, img, 12) < e.cfg.CacheDiffThresh {
@@ -198,7 +208,7 @@ func (e *PPOCREngine) Recognize(ctx context.Context, img *image.RGBA) (Result, e
 		return Result{}, fmt.Errorf("empty image bounds %dx%d", origW, origH)
 	}
 
-	detTensor, detW, detH := prepareDetInput(img, e.cfg.DetLimitSide)
+	detTensor, detW, detH := prepareDetInput(img, limitSide)
 	detOut, detShape, err := e.detSess.RunFloat32(detTensor, []int64{1, 3, int64(detH), int64(detW)})
 	if err != nil {
 		return Result{}, fmt.Errorf("ocr det inference: %w", err)
@@ -224,7 +234,7 @@ func (e *PPOCREngine) Recognize(ctx context.Context, img *image.RGBA) (Result, e
 
 	sortItemsReadingOrder(items)
 
-	if !e.cfg.DisableCache {
+	if useCache {
 		e.cacheMu.Lock()
 		e.lastFrame = img
 		e.lastItems = make([]Item, len(items))
@@ -253,6 +263,9 @@ func prepareDetInput(img *image.RGBA, limitSide int) ([]float32, int, int) {
 	}
 	if limitSide > 0 && maxSide > limitSide {
 		ratio = float64(limitSide) / float64(maxSide)
+	} else if maxSide < 480 {
+		// Slightly upscale small cropped regions (e.g. zoom/nearby patches) so 10-12px form text stays crisp for DBNet.
+		ratio = math.Min(1.5, 640.0/float64(maxSide))
 	}
 
 	detW := roundTo32(float64(origW) * ratio)

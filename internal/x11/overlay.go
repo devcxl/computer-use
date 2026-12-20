@@ -123,6 +123,95 @@ func DrawCoordGrid(src *image.RGBA, xMin, yMin, xMax, yMax float64, divisions in
 	return dst
 }
 
+// OverlayMark describes one numbered Set-of-Mark box to draw on a screenshot copy.
+type OverlayMark struct {
+	ID   int
+	Kind string // "a11y", "text", "icon", "control"
+	Box  image.Rectangle
+}
+
+// DrawMarks returns a copy of src annotated with color-coded outlines and non-overlapping
+// numbered badges ([1], [2], ...) so VLMs can select small icons/switches by ID instead of
+// estimating pixel coordinates visually.
+func DrawMarks(src *image.RGBA, marks []OverlayMark) *image.RGBA {
+	if src == nil {
+		return nil
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Copy(dst, image.Point{}, src, b, draw.Src, nil)
+	if len(marks) == 0 {
+		return dst
+	}
+
+	fg := color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	placedBadges := make([]image.Rectangle, 0, len(marks))
+
+	for _, m := range marks {
+		r := m.Box.Intersect(dst.Bounds())
+		if r.Empty() {
+			continue
+		}
+		borderCol := color.RGBA{R: 235, G: 85, B: 20, A: 230} // orange: icon/control
+		badgeBg := color.RGBA{R: 210, G: 65, B: 10, A: 235}
+		switch m.Kind {
+		case "a11y":
+			borderCol = color.RGBA{R: 20, G: 120, B: 255, A: 230}
+			badgeBg = color.RGBA{R: 15, G: 95, B: 220, A: 235}
+		case "text":
+			borderCol = color.RGBA{R: 15, G: 170, B: 75, A: 215}
+			badgeBg = color.RGBA{R: 12, G: 135, B: 58, A: 230}
+		}
+
+		// Draw 1px crisp box border.
+		for x := r.Min.X; x < r.Max.X; x++ {
+			blendPixel(dst, x, r.Min.Y, borderCol)
+			blendPixel(dst, x, r.Max.Y-1, borderCol)
+		}
+		for y := r.Min.Y; y < r.Max.Y; y++ {
+			blendPixel(dst, r.Min.X, y, borderCol)
+			blendPixel(dst, r.Max.X-1, y, borderCol)
+		}
+
+		label := fmt.Sprintf("%d", m.ID)
+		bw := len(label)*6 + 3
+		bh := 11
+
+		// Place badge just above top-left so tiny icons remain completely uncovered;
+		// try alternate anchors if overlapping an existing badge.
+		candidates := [][2]int{
+			{r.Min.X, r.Min.Y - bh - 1},
+			{r.Min.X - bw - 1, r.Min.Y},
+			{r.Max.X + 1, r.Min.Y},
+			{r.Min.X, r.Max.Y + 1},
+			{r.Min.X, r.Min.Y},
+		}
+		bx, by := candidates[0][0], candidates[0][1]
+		for _, c := range candidates {
+			cx := max(0, min(w-bw-1, c[0]))
+			cy := max(0, min(h-bh-1, c[1]))
+			br := image.Rect(cx, cy, cx+bw, cy+bh)
+			if !badgeOverlaps(br, placedBadges) {
+				bx, by = cx, cy
+				placedBadges = append(placedBadges, br)
+				break
+			}
+		}
+		drawBadge(dst, bx, by, label, badgeBg, fg)
+	}
+	return dst
+}
+
+func badgeOverlaps(r image.Rectangle, list []image.Rectangle) bool {
+	for _, o := range list {
+		if r.Overlaps(o) {
+			return true
+		}
+	}
+	return false
+}
+
 func blendPixel(img *image.RGBA, x, y int, c color.RGBA) {
 	b := img.Bounds()
 	if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
