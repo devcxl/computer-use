@@ -1,0 +1,313 @@
+package action
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"strings"
+
+	"computer-use/internal/input"
+)
+
+// ActionType enumerates all supported desktop actions.
+type ActionType string
+
+const (
+	ActClick       ActionType = "click"
+	ActDoubleClick ActionType = "double_click"
+	ActRightClick  ActionType = "right_click"
+	ActDrag        ActionType = "drag"
+	ActScroll      ActionType = "scroll"
+	ActKey         ActionType = "key"
+	ActType        ActionType = "type"
+	ActWait        ActionType = "wait"
+	ActDone        ActionType = "done"
+	ActFail        ActionType = "fail"
+)
+
+const (
+	DefaultWaitMs = 1000
+	MaxWaitMs     = 10000
+)
+
+// CoordScale specifies the coordinate space produced by a VLM.
+type CoordScale string
+
+const (
+	ScaleNormalized1 CoordScale = "normalized_1" // 0.0 ~ 1.0
+	ScaleGrid1000    CoordScale = "grid_1000"    // 0 ~ 1000
+	ScalePixel       CoordScale = "pixel"        // 0 ~ imgW/imgH
+)
+
+// Action represents a single validated decision from a VLM or scripted runner.
+type Action struct {
+	Type       ActionType `json:"type"`
+	X          *float64   `json:"x,omitempty"`
+	Y          *float64   `json:"y,omitempty"`
+	EndX       *float64   `json:"end_x,omitempty"`
+	EndY       *float64   `json:"end_y,omitempty"`
+	DX         *int       `json:"dx,omitempty"`
+	DY         *int       `json:"dy,omitempty"`
+	Text       *string    `json:"text,omitempty"`
+	Key        *string    `json:"key,omitempty"`
+	DurationMs *int       `json:"duration_ms,omitempty"`
+	Thought    string     `json:"thought,omitempty"`
+	Reason     string     `json:"reason,omitempty"`
+}
+
+// ParseJSON extracts the first JSON object from raw model output, normalizes
+// coordinates according to scale, canonicalizes key combinations, and validates the result.
+func ParseJSON(raw string, scale CoordScale, imgW, imgH int) (Action, error) {
+	jsonStr, err := ExtractJSONObject(raw)
+	if err != nil {
+		return Action{}, err
+	}
+
+	var act Action
+	if err := json.Unmarshal([]byte(jsonStr), &act); err != nil {
+		return Action{}, fmt.Errorf("unmarshal action json: %w", err)
+	}
+
+	act.Type = ActionType(strings.ToLower(strings.TrimSpace(string(act.Type))))
+
+	if err := act.normalizeCoords(scale, imgW, imgH); err != nil {
+		return Action{}, err
+	}
+
+	if act.Type == ActKey && act.Key != nil {
+		norm, err := input.NormalizeCombo(*act.Key)
+		if err != nil {
+			return Action{}, fmt.Errorf("normalize key %q: %w", *act.Key, err)
+		}
+		act.Key = &norm
+	}
+
+	if act.Type == ActWait && act.DurationMs == nil {
+		d := DefaultWaitMs
+		act.DurationMs = &d
+	}
+
+	if err := act.Validate(); err != nil {
+		return Action{}, err
+	}
+	return act, nil
+}
+
+// ExtractJSONObject strips Markdown code fences and returns the first balanced {...} object.
+func ExtractJSONObject(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", fmt.Errorf("empty model response")
+	}
+
+	// Find first '{' and scan for matching '}' respecting JSON string escapes.
+	start := strings.IndexByte(s, '{')
+	if start < 0 {
+		return "", fmt.Errorf("no json object found in response")
+	}
+
+	depth := 0
+	inString := false
+	escaped := false
+
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inString = false
+			}
+			continue
+		}
+
+		switch c {
+		case '"':
+			inString = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return s[start : i+1], nil
+			}
+		}
+	}
+
+	return "", fmt.Errorf("unterminated json object in response")
+}
+
+func (a *Action) normalizeCoords(scale CoordScale, imgW, imgH int) error {
+	if scale == "" || scale == ScaleNormalized1 {
+		return nil
+	}
+
+	scaleVal := func(v *float64, denom float64) error {
+		if v == nil {
+			return nil
+		}
+		if denom <= 0 {
+			return fmt.Errorf("invalid coordinate scale denominator %v", denom)
+		}
+		n := *v / denom
+		*v = n
+		return nil
+	}
+
+	switch scale {
+	case ScaleGrid1000:
+		for _, p := range []*float64{a.X, a.Y, a.EndX, a.EndY} {
+			if err := scaleVal(p, 1000.0); err != nil {
+				return err
+			}
+		}
+	case ScalePixel:
+		if imgW <= 0 || imgH <= 0 {
+			return fmt.Errorf("pixel coord_scale requires positive image dimensions (%dx%d)", imgW, imgH)
+		}
+		if err := scaleVal(a.X, float64(imgW)); err != nil {
+			return err
+		}
+		if err := scaleVal(a.EndX, float64(imgW)); err != nil {
+			return err
+		}
+		if err := scaleVal(a.Y, float64(imgH)); err != nil {
+			return err
+		}
+		if err := scaleVal(a.EndY, float64(imgH)); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("unknown coord_scale %q", scale)
+	}
+	return nil
+}
+
+// Validate checks semantic correctness of all required fields and coordinate bounds.
+func (a *Action) Validate() error {
+	checkPoint := func(name string, x, y *float64) error {
+		if x == nil || y == nil {
+			return fmt.Errorf("%s requires %s coordinates", a.Type, name)
+		}
+		if math.IsNaN(*x) || math.IsInf(*x, 0) || math.IsNaN(*y) || math.IsInf(*y, 0) {
+			return fmt.Errorf("%s %s coordinates must be finite", a.Type, name)
+		}
+		if *x < 0 || *x > 1 || *y < 0 || *y > 1 {
+			return fmt.Errorf("%s %s coordinates out of bounds [0,1]: (%.4f, %.4f)", a.Type, name, *x, *y)
+		}
+		return nil
+	}
+
+	switch a.Type {
+	case ActClick, ActDoubleClick, ActRightClick:
+		return checkPoint("target", a.X, a.Y)
+
+	case ActDrag:
+		if err := checkPoint("start", a.X, a.Y); err != nil {
+			return err
+		}
+		return checkPoint("end", a.EndX, a.EndY)
+
+	case ActScroll:
+		if err := checkPoint("target", a.X, a.Y); err != nil {
+			return err
+		}
+		dx, dy := 0, 0
+		if a.DX != nil {
+			dx = *a.DX
+		}
+		if a.DY != nil {
+			dy = *a.DY
+		}
+		if dx == 0 && dy == 0 {
+			return fmt.Errorf("scroll requires non-zero dx or dy")
+		}
+		return nil
+
+	case ActKey:
+		if a.Key == nil || strings.TrimSpace(*a.Key) == "" {
+			return fmt.Errorf("key action requires non-empty key")
+		}
+		norm, err := input.NormalizeCombo(*a.Key)
+		if err != nil {
+			return err
+		}
+		a.Key = &norm
+		return nil
+
+	case ActType:
+		if a.Text == nil || *a.Text == "" {
+			return fmt.Errorf("type action requires non-empty text")
+		}
+		return nil
+
+	case ActWait:
+		if a.DurationMs == nil {
+			d := DefaultWaitMs
+			a.DurationMs = &d
+		}
+		if *a.DurationMs <= 0 || *a.DurationMs > MaxWaitMs {
+			return fmt.Errorf("wait duration_ms must be in (0, %d], got %d", MaxWaitMs, *a.DurationMs)
+		}
+		return nil
+
+	case ActDone, ActFail:
+		return nil
+
+	default:
+		return fmt.Errorf("unknown action type %q", a.Type)
+	}
+}
+
+// NormToScreen converts normalized [0,1] monitor coordinates to X11 root pixel coordinates.
+func NormToScreen(nx, ny float64, monX, monY, monW, monH int) (int, int) {
+	if nx < 0 {
+		nx = 0
+	} else if nx > 1 {
+		nx = 1
+	}
+	if ny < 0 {
+		ny = 0
+	} else if ny > 1 {
+		ny = 1
+	}
+
+	px := monX + int(math.Round(nx*float64(monW-1)))
+	py := monY + int(math.Round(ny*float64(monH-1)))
+	return px, py
+}
+
+// Signature returns a compact canonical string for loop/repetition detection.
+func (a Action) Signature() string {
+	var b strings.Builder
+	b.WriteString(string(a.Type))
+	if a.X != nil && a.Y != nil {
+		fmt.Fprintf(&b, "@%d,%d", int(math.Round(*a.X*1000)), int(math.Round(*a.Y*1000)))
+	}
+	if a.EndX != nil && a.EndY != nil {
+		fmt.Fprintf(&b, "->%d,%d", int(math.Round(*a.EndX*1000)), int(math.Round(*a.EndY*1000)))
+	}
+	if a.DX != nil || a.DY != nil {
+		dx, dy := 0, 0
+		if a.DX != nil {
+			dx = *a.DX
+		}
+		if a.DY != nil {
+			dy = *a.DY
+		}
+		fmt.Fprintf(&b, ":%d,%d", dx, dy)
+	}
+	if a.Key != nil {
+		fmt.Fprintf(&b, ":%s", *a.Key)
+	}
+	if a.Text != nil {
+		fmt.Fprintf(&b, ":%q", *a.Text)
+	}
+	return b.String()
+}
