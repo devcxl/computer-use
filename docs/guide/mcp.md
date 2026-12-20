@@ -12,11 +12,12 @@
 |---|---|---|
 | `-display` | `$DISPLAY` | X11 Display 地址（如 `:0`），同步透传给 `xsel` |
 | `-coord-scale` | `grid_1000` | 坐标体系：`grid_1000`（`0~1000`）、`pixel`（相对缩放后截图尺寸）、`normalized_1`（`0.0~1.0`） |
-| `-max-dim` | `1024` | 返回截图的长边上限（控制外部 Agent 对话 Token 与兼容 API 尺寸限制） |
-| `-image-format` | `jpeg` | `jpeg`（推荐，单图约 40–80KB）或 `png` |
-| `-jpeg-quality` | `80` | JPEG 压缩质量（1–100） |
+| `-max-dim` | `896` | 返回截图的长边上限（控制外部 Agent 对话 Token 与兼容 API 尺寸限制） |
+| `-image-format` | `jpeg` | `jpeg`（推荐，单图约 25–60KB）或 `png` |
+| `-jpeg-quality` | `68` | JPEG 压缩质量（1–100） |
 | `-image-mode` | `inline` | `inline`（MCP `ImageContent` 直接返图）或 `file`（落盘 `0600` 文件返回路径，适配不支持图像结果的客户端） |
-| `-grid` | `false` | 默认在返回给模型的截图副本上叠加 10×10 坐标刻度网格（不影响真实桌面与帧差校验；也可在单次 Tool 调用时按需传 `grid: true`） |
+| `-grid` | `false` | 默认在返回给模型的截图副本上叠加自适应坐标刻度网格（不影响真实桌面与帧差校验；推荐按需在单次调用传 `grid: true`） |
+| `-preserve-clipboard` | `false` | 设为 `true` 时在 `type` 输入前后备份并恢复原剪贴板（默认关闭以省去 2 次 `xsel` fork 及 settle 等待，单次省约 250ms） |
 | `-hotkey` | `super+f12` | 全局急停热键（穿透 X11 菜单/全屏 Grab） |
 | `-auto-deny-high` | `false` | 设为 `true` 时彻底禁止危险区动作，即使传 `confirm_danger_zone: true` 也不放行 |
 | `-log-dir` | 空（不落盘） | 传入目录路径时将每次 MCP 调用记录至 `session.jsonl`（权限 `0700`/`0600`） |
@@ -33,7 +34,7 @@
       "args": [
         "mcp",
         "-coord-scale", "grid_1000",
-        "-max-dim", "1024"
+        "-max-dim", "896"
       ],
       "env": {
         "DISPLAY": ":0"
@@ -48,7 +49,7 @@
 ```bash
 claude mcp add computer-use \
   -e DISPLAY=:0 \
-  -- /home/devcxl/Projects/computer-use/bin/computer-use mcp -coord-scale grid_1000 -max-dim 1024
+  -- /home/devcxl/Projects/computer-use/bin/computer-use mcp -coord-scale grid_1000 -max-dim 896
 ```
 
 ### 面向高速/通用多模态模型（如 DeepSeek V4.1 Flash）的调优建议
@@ -61,17 +62,28 @@ claude mcp add computer-use \
 
 ## 3. 暴露的 MCP 工具说明
 
-为尽量节省外部 Agent 上下文窗口，Server 仅暴露 **2 个高内聚工具**（**刻意不提供解锁急停的工具**）：
+为尽量节省外部 Agent 上下文窗口与模型回合数，Server 暴露 **4 个高内聚工具**（**刻意不提供解锁急停的工具**）：
+
+### `desktop_windows`（只读）
+直接通过 X11/EWMH 枚举当前运行中的 UI 应用窗口（**包含已最小化的窗口**，自动过滤桌面、面板/Dock），无需调用 shell / `xdotool`：
+- 入参：`query`（可选，不区分大小写匹配标题、`WM_CLASS`、`WM_INSTANCE`）。
+- 返回：`windows` 列表，每项包含 `window_id`、`title`、`wm_class`、`wm_instance`、`pid`、`minimized`、`active`、`bounds` 以及按当前 `coord_scale` 换算的 `coord_bounds`。
 
 ### `desktop_state`（只读）
 获取当前主屏状态，不改变桌面：
-- 入参：`include_screenshot`（默认 `true`）、`grid`（可选覆盖 `-grid`）、`crop_x / crop_y / crop_w / crop_h`（可选局部放大）。
-- 返回：`halted` 状态、`coord_scale`、主屏与缩放图尺寸、光标坐标、活动窗口（ID / 标题 / `WM_CLASS`），以及 `ImageContent`（或 `file` 模式下的 `file_path`）。
+- 入参：`include_screenshot`（默认 `true`）、`grid`（可选覆盖 `-grid`）、**`zoom_x / zoom_y / zoom_radius`**（推荐居中放大，避免手动算错裁剪框）或 `crop_x / crop_y / crop_w / crop_h`。
+- 返回：`halted` 状态、`coord_scale`、主屏与缩放图尺寸、`view_bounds`、光标坐标、活动窗口（ID / 标题 / `WM_CLASS` + **`active_window_bounds`** 窗口几何），以及 `ImageContent`（或 `file` 模式下的 `file_path`）。
 
-### `desktop_action`（写操作）
-串行执行单个原子操作，自动经过安全门控、XTEST/剪贴板注入与双阶段帧差校验：
-- 入参：`type`（`click` / `double_click` / `right_click` / `drag` / `scroll` / `key` / `type` / `wait`）、坐标与动作参数、`include_screenshot`（默认 `true`，连续批操作可设 `false` 省 Token）、`grid`、`confirm_danger_zone`（仅在人类明确同意后用于高风险区）。
-- 返回：`status`（`ok` / `blocked` / `needs_confirmation` / `loop_guard` / `halted`）、双阶段校验结果（`changed` / `unchanged` / `still_changing` / `waited`）、最新窗口与动作后截图。
+### `desktop_sequence`（推荐：批量原子动作）
+一次提交 1~20 个连续动作（如 `[click 输入框, type "你好", key "enter"]` 或 `[activate app="wechat", click, type, key]`），大幅削减外部 LLM 往返回合：
+- 入参：`steps`（动作数组，每步支持 `delay_ms` 与 `confirm_danger_zone`）、`step_delay_ms`（默认 `60ms`）、`include_screenshot`（默认 `true`，仅末尾返回 1 张图）、`grid`。
+- 执行特性：每步执行前均实时检查安全门控、急停熔断与 Fail-safe；遇 `blocked` / `needs_confirmation` / `halted` 立即停步并返回已完成步骤；全部完成后仅执行 1 次双阶段帧差校验与截屏。
+
+### `desktop_action`（单步写操作）
+串行执行单个原子操作，自动经过安全门控、XTEST/剪贴板注入与自适应双阶段帧差校验：
+- 入参：`type`（`click` / `double_click` / `right_click` / `drag` / `scroll` / `key` / `type` / `wait` / `activate`）、坐标与动作参数、`include_screenshot`（默认 `true`）、`grid`、`confirm_danger_zone`。
+- `activate` 动作：通过 `app`（匹配 `WM_CLASS` / 实例 / 标题子串，取最匹配且未最小化的窗口）或 `window_id`（来自 `desktop_windows`）直接聚焦并恢复已有窗口，例如 `{"type":"activate","app":"wechat"}`；可放在 `desktop_sequence` 首步，一步完成「唤出应用 → 点击 → 输入 → 发送」。
+- 返回：`status`（`ok` / `blocked` / `needs_confirmation` / `loop_guard` / `halted`）、双阶段校验结果（`changed` / `unchanged` / `still_changing` / `waited`）、最新窗口几何与动作后截图。
 
 ## 4. MCP 模式安全与急停熔断
 

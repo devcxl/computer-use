@@ -8,3 +8,6 @@ probe.png
 docs/node_modules/
 docs/.vitepress/cache/
 docs/.vitepress/dist/
+
+# Local agent config
+.opencode/
