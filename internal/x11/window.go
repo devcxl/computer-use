@@ -24,6 +24,7 @@ type WindowInfo struct {
 	Title    string        `json:"title"`
 	WMClass  string        `json:"wm_class"`
 	Instance string        `json:"wm_instance,omitempty"`
+	PID      int           `json:"pid,omitempty"`
 	Bounds   *WindowBounds `json:"bounds,omitempty"`
 }
 
@@ -230,6 +231,7 @@ func (c *Conn) ActiveWindow() (WindowInfo, error) {
 	info := WindowInfo{ID: uint32(win)}
 	info.Title = c.windowTitle(win)
 	info.Instance, info.WMClass = c.windowClass(win)
+	info.PID = c.windowPID(win)
 	info.Bounds = c.windowBounds(win)
 	return info, nil
 }
