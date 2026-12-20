@@ -32,7 +32,7 @@ export default defineConfig({
           { text: '安全护栏与急停', link: '/guide/safety' },
           { text: '架构与实现原理', link: '/guide/architecture' },
           { text: 'MCP 调用性能分析与加速优化', link: '/guide/performance' },
-          { text: '语义定位与模型加速方案（Jev / PaddleOCR）', link: '/guide/semantic-locate' }
+          { text: '语义定位与加速方案（RapidOCR 侧车）', link: '/guide/semantic-locate' }
         ]
       }
     ],

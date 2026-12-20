@@ -84,7 +84,7 @@ flowchart TD
 
 ### 5.1 复用现有 MCP 工具（不增加工具数量）
 
-继续保持极简的 **3 个 MCP Tool**（`desktop_state`、`desktop_action`、`desktop_sequence`）：
+继续保持极简的 **4 个 MCP Tool**（`desktop_windows`、`desktop_state`、`desktop_action`、`desktop_sequence`，不新增独立 OCR 工具）：
 
 - **`desktop_state` 新增可选参数**：
   - `include_ocr` (`bool`, 默认 `false`)：设为 `true` 时，在返回 JSON 中附带当前窗口/屏幕的结构化 OCR 文字列表（按 `coord_scale` 输出 `text`、`box`、`center`、`score`），主模型开局一次看全文字，无需额外工具。
