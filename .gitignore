@@ -11,5 +11,3 @@ docs/.vitepress/dist/
 
 # Local agent config
 .opencode/
-tools/ocr-sidecar/.venv/
-tools/ocr-sidecar/__pycache__/

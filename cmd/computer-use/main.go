@@ -6,6 +6,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"image"
+	"image/draw"
+	_ "image/jpeg"
+	_ "image/png"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -41,6 +45,10 @@ func main() {
 		err = cmdRun(os.Args[2:])
 	case "mcp":
 		err = cmdMCP(os.Args[2:])
+	case "ocr-init":
+		err = cmdOCRInit(os.Args[2:])
+	case "ocr-probe":
+		err = cmdOCRProbe(os.Args[2:])
 	case "-h", "--help", "help":
 		printUsage()
 		return
@@ -63,7 +71,9 @@ Usage:
   computer-use probe [flags]         M0 environment probe (monitor, window, cursor, screenshot, xsel)
   computer-use smoke [flags]         M1 end-to-end smoke test (terminal + ASCII/Chinese + verify + logs)
   computer-use run [flags] <task>    Run cloud VLM desktop automation loop
-  computer-use mcp [flags]           Run stdio MCP server for external agents (Claude Code, Cursor, etc.)
+  computer-use mcp [flags]           Run stdio MCP server for external agents (auto-loads embedded OCR if initialized)
+  computer-use ocr-init [flags]      Download embedded PP-OCRv4 ONNX models (~15 MB) to local cache
+  computer-use ocr-probe [flags] <img> Test embedded OCR on an image file (prints CUDA/CPU mode, latency, text)
 
 Environment variables (for run):
   CU_BASE_URL       OpenAI-compatible API base URL (e.g. https://.../v1)
@@ -404,7 +414,10 @@ func cmdMCP(args []string) error {
 	imageMode := fs.String("image-mode", mcpserver.ImageModeInline, "inline (MCP ImageContent) | file (temp file path)")
 	grid := fs.Bool("grid", false, "overlay coordinate reference grid on screenshots by default")
 	preserveClipboard := fs.Bool("preserve-clipboard", false, "backup and restore clipboard on type action (adds ~250ms per type)")
-	ocrURL := fs.String("ocr-url", envOr("CU_OCR_URL", ""), "optional local RapidOCR sidecar URL (e.g. http://127.0.0.1:18640)")
+	ocrModelDir := fs.String("ocr-model-dir", envOr("CU_OCR_MODEL_DIR", ocr.DefaultModelDir()), "embedded PP-OCRv4 model directory (auto-loaded when ready)")
+	ocrCUDA := fs.Bool("ocr-cuda", true, "use CUDA GPU acceleration for embedded OCR (falls back to CPU automatically)")
+	ocrURL := fs.String("ocr-url", envOr("CU_OCR_URL", ""), "optional external HTTP OCR endpoint override")
+	noOCR := fs.Bool("no-ocr", false, "disable OCR even when embedded models are installed")
 	ocrMinScore := fs.Float64("ocr-min-score", 0.65, "minimum OCR confidence threshold [0..1]")
 	hotkey := fs.String("hotkey", envOr("CU_HOTKEY", "super+f12"), "emergency stop hotkey (empty to disable)")
 	autoDenyHigh := fs.Bool("auto-deny-high", false, "strictly block danger-zone actions even with confirm_danger_zone=true")
@@ -431,7 +444,11 @@ func cmdMCP(args []string) error {
 	textInj.PreserveClipboard = *preserveClipboard
 
 	var ocrClient ocr.Recognizer
-	if strings.TrimSpace(*ocrURL) != "" {
+	var ocrMode string
+	switch {
+	case *noOCR:
+		ocrMode = "disabled"
+	case strings.TrimSpace(*ocrURL) != "":
 		oc, err := ocr.NewHTTPClient(ocr.ClientConfig{
 			Endpoint: *ocrURL,
 			MinScore: *ocrMinScore,
@@ -440,6 +457,30 @@ func cmdMCP(args []string) error {
 			return err
 		}
 		ocrClient = oc
+		ocrMode = "http"
+	case ocr.EmbeddedSupported() && ocr.ModelsReady(*ocrModelDir):
+		cfg := ocr.DefaultPPOCRConfig()
+		cfg.ModelDir = *ocrModelDir
+		cfg.UseCUDA = *ocrCUDA
+		cfg.MinScore = *ocrMinScore
+		eng, err := ocr.NewPPOCREngine(cfg)
+		if err != nil {
+			logger.Warn("failed to load embedded OCR engine; continuing without OCR", "dir", *ocrModelDir, "err", err)
+			ocrMode = "error"
+		} else {
+			defer eng.Close()
+			ocrClient = eng
+			if eng.UsingCUDA() {
+				ocrMode = "embedded-cuda"
+			} else {
+				ocrMode = "embedded-cpu"
+			}
+		}
+	default:
+		ocrMode = "not-initialized"
+		if ocr.EmbeddedSupported() {
+			logger.Info("embedded OCR models not found; run 'computer-use ocr-init' once to enable click_text/wait_for_text", "dir", *ocrModelDir)
+		}
 	}
 
 	srv, err := mcpserver.New(mcpserver.Config{
@@ -487,10 +528,105 @@ func cmdMCP(args []string) error {
 		"grid", *grid,
 		"image_mode", *imageMode,
 		"ocr_enabled", ocrClient != nil,
+		"ocr_mode", ocrMode,
 		"hotkey", *hotkey,
 	)
 
 	return srv.MCP().Run(baseCtx, &mcp.StdioTransport{})
+}
+
+func cmdOCRInit(args []string) error {
+	fs := flag.NewFlagSet("ocr-init", flag.ExitOnError)
+	dir := fs.String("dir", envOr("CU_OCR_MODEL_DIR", ocr.DefaultModelDir()), "target directory for PP-OCRv4 ONNX models")
+	force := fs.Bool("force", false, "re-download models even if already present")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSig()
+
+	fmt.Printf("Model directory: %s\n", *dir)
+	if err := ocr.DownloadModels(ctx, *dir, *force, os.Stdout); err != nil {
+		return err
+	}
+	fmt.Println("Embedded PP-OCRv4 models are ready. 'computer-use mcp' will auto-enable OCR on next start.")
+	return nil
+}
+
+func cmdOCRProbe(args []string) error {
+	fs := flag.NewFlagSet("ocr-probe", flag.ExitOnError)
+	dir := fs.String("dir", envOr("CU_OCR_MODEL_DIR", ocr.DefaultModelDir()), "PP-OCRv4 model directory")
+	useCUDA := fs.Bool("cuda", true, "try CUDA GPU acceleration first")
+	minScore := fs.Float64("min-score", 0.65, "minimum OCR confidence [0..1]")
+	limitSide := fs.Int("limit-side", 960, "max side length for detection resize")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: computer-use ocr-probe [flags] <image-path>")
+	}
+	imgPath := fs.Arg(0)
+
+	if !ocr.EmbeddedSupported() {
+		return fmt.Errorf("this binary was built without CGO; rebuild with CGO_ENABLED=1 to use embedded OCR")
+	}
+	if !ocr.ModelsReady(*dir) {
+		return fmt.Errorf("OCR models not found in %q; run 'computer-use ocr-init' first", *dir)
+	}
+
+	f, err := os.Open(imgPath)
+	if err != nil {
+		return fmt.Errorf("open image: %w", err)
+	}
+	defer f.Close()
+
+	src, _, err := image.Decode(f)
+	if err != nil {
+		return fmt.Errorf("decode image %q: %w", imgPath, err)
+	}
+	rgba := imageToRGBA(src)
+
+	tLoad := time.Now()
+	cfg := ocr.DefaultPPOCRConfig()
+	cfg.ModelDir = *dir
+	cfg.UseCUDA = *useCUDA
+	cfg.MinScore = *minScore
+	cfg.DetLimitSide = *limitSide
+	cfg.DisableCache = true
+	eng, err := ocr.NewPPOCREngine(cfg)
+	if err != nil {
+		return err
+	}
+	defer eng.Close()
+	loadMs := time.Since(tLoad).Milliseconds()
+
+	res, err := eng.Recognize(context.Background(), rgba)
+	if err != nil {
+		return err
+	}
+
+	backend := "CPU"
+	if eng.UsingCUDA() {
+		backend = "CUDA"
+	}
+	fmt.Printf("Image   : %s (%dx%d)\n", imgPath, rgba.Bounds().Dx(), rgba.Bounds().Dy())
+	fmt.Printf("Backend : %s (load=%dms, infer=%dms, items=%d)\n", backend, loadMs, res.ElapsedMs, len(res.Items))
+	for i, it := range res.Items {
+		fmt.Printf("[%02d] score=%.3f box=(%d,%d %dx%d) text=%q\n",
+			i+1, it.Score, it.Box.X, it.Box.Y, it.Box.Width, it.Box.Height, it.Text)
+	}
+	return nil
+}
+
+func imageToRGBA(src image.Image) *image.RGBA {
+	if rgba, ok := src.(*image.RGBA); ok && rgba.Bounds().Min.X == 0 && rgba.Bounds().Min.Y == 0 {
+		return rgba
+	}
+	b := src.Bounds()
+	dst := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	draw.Draw(dst, dst.Bounds(), src, b.Min, draw.Src)
+	return dst
 }
 
 func buildSafetyConfig(hotkey string, autoDenyHigh bool) runtime.SafetyConfig {

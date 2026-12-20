@@ -1,3 +1,0 @@
-# Lightweight PaddleOCR PP-OCRv4/v5 inference via ONNX Runtime.
-# For NVIDIA GPU acceleration (e.g. RTX 3060), install onnxruntime-gpu instead of onnxruntime.
-rapidocr-onnxruntime>=1.4.0
