@@ -1,0 +1,10 @@
+bin/
+sessions/
+probe.jpg
+probe.png
+*.test
+
+# VitePress docs
+docs/node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
