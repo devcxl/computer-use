@@ -54,26 +54,32 @@ func (c *Conn) CapturePrimary() (*image.RGBA, error) {
 	return c.CaptureMonitor(c.Monitor)
 }
 
+// ScaledSize computes the proportional output dimensions when bounding the longest side by maxDim.
+func ScaledSize(w, h, maxDim int) (int, int) {
+	if w <= 0 || h <= 0 {
+		return 0, 0
+	}
+	if maxDim <= 0 || (w <= maxDim && h <= maxDim) {
+		return w, h
+	}
+	if w >= h {
+		return maxDim, max(1, h*maxDim/w)
+	}
+	return max(1, w*maxDim/h), maxDim
+}
+
 // ResizeMaxDim scales img down proportionally if its longest side exceeds maxDim.
 func ResizeMaxDim(src image.Image, maxDim int) *image.RGBA {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
-	if maxDim <= 0 || (w <= maxDim && h <= maxDim) {
+	nw, nh := ScaledSize(w, h, maxDim)
+	if nw == w && nh == h {
 		if rgba, ok := src.(*image.RGBA); ok && b.Min.X == 0 && b.Min.Y == 0 {
 			return rgba
 		}
 		dst := image.NewRGBA(image.Rect(0, 0, w, h))
 		draw.Copy(dst, image.Point{}, src, b, draw.Src, nil)
 		return dst
-	}
-
-	var nw, nh int
-	if w >= h {
-		nw = maxDim
-		nh = max(1, h*maxDim/w)
-	} else {
-		nh = maxDim
-		nw = max(1, w*maxDim/h)
 	}
 
 	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))

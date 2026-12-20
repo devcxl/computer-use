@@ -1,0 +1,64 @@
+package x11
+
+import (
+	"image"
+	"image/color"
+	"testing"
+)
+
+func TestScaledSizeAndCropNormalized(t *testing.T) {
+	w, h := ScaledSize(1920, 1080, 1024)
+	if w != 1024 || h != 576 {
+		t.Fatalf("ScaledSize(1920,1080,1024) = (%d,%d), want (1024,576)", w, h)
+	}
+
+	src := image.NewRGBA(image.Rect(0, 0, 200, 100))
+	for y := 0; y < 100; y++ {
+		for x := 0; x < 200; x++ {
+			src.SetRGBA(x, y, color.RGBA{R: uint8(x), G: uint8(y), B: 50, A: 255})
+		}
+	}
+
+	cropped, err := CropNormalized(src, 0.25, 0.20, 0.75, 0.80)
+	if err != nil {
+		t.Fatalf("CropNormalized failed: %v", err)
+	}
+	if cropped.Bounds().Dx() != 100 || cropped.Bounds().Dy() != 60 {
+		t.Fatalf("unexpected crop size %v", cropped.Bounds())
+	}
+	got := cropped.RGBAAt(0, 0)
+	if got.R != 50 || got.G != 20 {
+		t.Fatalf("unexpected top-left pixel %v, want R=50 G=20", got)
+	}
+
+	if _, err := CropNormalized(src, 0.8, 0.1, 0.2, 0.5); err == nil {
+		t.Fatalf("expected error for inverted crop bounds")
+	}
+}
+
+func TestDrawCoordGridDoesNotMutateSource(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 200, 100))
+	for i := 0; i < len(src.Pix); i += 4 {
+		src.Pix[i+0] = 20
+		src.Pix[i+1] = 20
+		src.Pix[i+2] = 20
+		src.Pix[i+3] = 255
+	}
+
+	out := DrawCoordGrid(src, 0, 0, 1000, 1000, 10)
+	// Source must remain untouched.
+	if src.RGBAAt(20, 50).R != 20 {
+		t.Fatalf("DrawCoordGrid mutated source image")
+	}
+
+	// Output must have grid lines drawn.
+	changed := 0
+	for i := 0; i < len(out.Pix); i += 4 {
+		if out.Pix[i] != 20 || out.Pix[i+1] != 20 || out.Pix[i+2] != 20 {
+			changed++
+		}
+	}
+	if changed == 0 {
+		t.Fatalf("expected grid overlay pixels to be drawn")
+	}
+}

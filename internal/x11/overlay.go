@@ -1,0 +1,168 @@
+package x11
+
+import (
+	"fmt"
+	"image"
+	"image/color"
+	"math"
+
+	"golang.org/x/image/draw"
+)
+
+// CropNormalized crops src to the normalized rectangle [x0..x1, y0..y1] in [0, 1].
+// Returns a newly allocated *image.RGBA starting at (0, 0).
+func CropNormalized(src *image.RGBA, x0, y0, x1, y1 float64) (*image.RGBA, error) {
+	if src == nil {
+		return nil, fmt.Errorf("nil source image")
+	}
+	if x0 < 0 || y0 < 0 || x1 > 1 || y1 > 1 || x1 <= x0 || y1 <= y0 {
+		return nil, fmt.Errorf("invalid normalized crop bounds: [%.4f..%.4f, %.4f..%.4f]", x0, x1, y0, y1)
+	}
+
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	px0 := int(math.Floor(x0 * float64(w)))
+	py0 := int(math.Floor(y0 * float64(h)))
+	px1 := int(math.Ceil(x1 * float64(w)))
+	py1 := int(math.Ceil(y1 * float64(h)))
+	if px1 <= px0 {
+		px1 = min(w, px0+1)
+	}
+	if py1 <= py0 {
+		py1 = min(h, py0+1)
+	}
+
+	subRect := image.Rect(b.Min.X+px0, b.Min.Y+py0, b.Min.X+px1, b.Min.Y+py1)
+	dst := image.NewRGBA(image.Rect(0, 0, subRect.Dx(), subRect.Dy()))
+	draw.Copy(dst, image.Point{}, src, subRect, draw.Src, nil)
+	return dst, nil
+}
+
+// DrawCoordGrid returns a copy of src with a subtle translucent coordinate grid and
+// edge axis labels spanning [xMin..xMax] horizontally and [yMin..yMax] vertically.
+// It never mutates src so Waiter frame-diff baselines stay untouched.
+func DrawCoordGrid(src *image.RGBA, xMin, yMin, xMax, yMax float64, divisions int) *image.RGBA {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Copy(dst, image.Point{}, src, b, draw.Src, nil)
+
+	if divisions <= 1 || w < 32 || h < 32 {
+		return dst
+	}
+
+	lineColor := color.RGBA{R: 255, G: 64, B: 64, A: 110}
+	bgColor := color.RGBA{R: 15, G: 15, B: 20, A: 190}
+	fgColor := color.RGBA{R: 255, G: 255, B: 255, A: 255}
+
+	formatTick := func(v float64, span float64) string {
+		if span <= 2.0 {
+			return fmt.Sprintf("%.2f", v)
+		}
+		return fmt.Sprintf("%d", int(math.Round(v)))
+	}
+
+	xSpan := xMax - xMin
+	ySpan := yMax - yMin
+
+	for i := 1; i < divisions; i++ {
+		t := float64(i) / float64(divisions)
+		x := int(math.Round(t * float64(w-1)))
+		for y := 0; y < h; y++ {
+			blendPixel(dst, x, y, lineColor)
+		}
+		label := formatTick(xMin+t*xSpan, xSpan)
+		drawBadge(dst, x+3, 4, label, bgColor, fgColor)
+	}
+
+	for i := 1; i < divisions; i++ {
+		t := float64(i) / float64(divisions)
+		y := int(math.Round(t * float64(h-1)))
+		for x := 0; x < w; x++ {
+			blendPixel(dst, x, y, lineColor)
+		}
+		label := formatTick(yMin+t*ySpan, ySpan)
+		drawBadge(dst, 4, y+3, label, bgColor, fgColor)
+	}
+
+	return dst
+}
+
+func blendPixel(img *image.RGBA, x, y int, c color.RGBA) {
+	b := img.Bounds()
+	if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
+		return
+	}
+	idx := img.PixOffset(x, y)
+	alpha := int(c.A)
+	inv := 255 - alpha
+	img.Pix[idx+0] = uint8((int(c.R)*alpha + int(img.Pix[idx+0])*inv) / 255)
+	img.Pix[idx+1] = uint8((int(c.G)*alpha + int(img.Pix[idx+1])*inv) / 255)
+	img.Pix[idx+2] = uint8((int(c.B)*alpha + int(img.Pix[idx+2])*inv) / 255)
+	img.Pix[idx+3] = 255
+}
+
+// Minimal 5x7 bitmap glyphs for digits 0-9, '.', and '-'.
+var glyph5x7 = map[rune][7]byte{
+	'0': {0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e},
+	'1': {0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e},
+	'2': {0x0e, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1f},
+	'3': {0x1e, 0x01, 0x01, 0x0e, 0x01, 0x01, 0x1e},
+	'4': {0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02},
+	'5': {0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e},
+	'6': {0x0e, 0x10, 0x1e, 0x11, 0x11, 0x11, 0x0e},
+	'7': {0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},
+	'8': {0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e},
+	'9': {0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c},
+	'.': {0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c},
+	'-': {0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00},
+}
+
+func drawBadge(img *image.RGBA, x, y int, text string, bg, fg color.RGBA) {
+	if text == "" {
+		return
+	}
+	const charW = 6 // 5px glyph + 1px spacing
+	const charH = 7
+	pad := 2
+	boxW := len(text)*charW + pad*2 - 1
+	boxH := charH + pad*2
+
+	// Clamp badge inside image bounds.
+	b := img.Bounds()
+	if x+boxW >= b.Max.X {
+		x = b.Max.X - boxW - 1
+	}
+	if y+boxH >= b.Max.Y {
+		y = b.Max.Y - boxH - 1
+	}
+	if x < 0 {
+		x = 0
+	}
+	if y < 0 {
+		y = 0
+	}
+
+	for dy := 0; dy < boxH; dy++ {
+		for dx := 0; dx < boxW; dx++ {
+			blendPixel(img, x+dx, y+dy, bg)
+		}
+	}
+
+	cx := x + pad
+	cy := y + pad
+	for _, r := range text {
+		rows, ok := glyph5x7[r]
+		if ok {
+			for ry := 0; ry < 7; ry++ {
+				bits := rows[ry]
+				for rx := 0; rx < 5; rx++ {
+					if (bits & (1 << (4 - rx))) != 0 {
+						blendPixel(img, cx+rx, cy+ry, fg)
+					}
+				}
+			}
+		}
+		cx += charW
+	}
+}
