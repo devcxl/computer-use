@@ -17,6 +17,7 @@ import (
 
 	"computer-use/internal/action"
 	"computer-use/internal/input"
+	"computer-use/internal/ocr"
 	"computer-use/internal/runtime"
 	"computer-use/internal/x11"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -53,11 +54,12 @@ func DefaultConfig() Config {
 	}
 }
 
-// Dependencies wires desktop IO, safety gate, and post-action waiter into the MCP server.
+// Dependencies wires desktop IO, safety gate, post-action waiter, and optional OCR into the MCP server.
 type Dependencies struct {
 	Env     runtime.DesktopEnv
 	Backend input.InputBackend
 	Text    input.TextInjector
+	OCR     ocr.Recognizer // Optional local RapidOCR sidecar client
 	Safety  *runtime.SafetyGate
 	Waiter  *runtime.Waiter
 	Logger  *slog.Logger
@@ -66,6 +68,8 @@ type Dependencies struct {
 // StateInput defines parameters for the desktop_state tool.
 type StateInput struct {
 	IncludeScreenshot *bool    `json:"include_screenshot,omitempty" jsonschema:"Include screenshot image (default true). Set false to inspect active window/cursor without image tokens."`
+	IncludeOCR        *bool    `json:"include_ocr,omitempty" jsonschema:"Run local OCR and return structured text entries with coordinates in coord_scale (requires -ocr-url; default false)."`
+	OCRScope          string   `json:"ocr_scope,omitempty" jsonschema:"OCR capture scope when include_ocr=true: window (default, active window only) or screen (full monitor)."`
 	Grid              *bool    `json:"grid,omitempty" jsonschema:"Overlay a coordinate reference grid on the returned screenshot (defaults to server -grid setting)."`
 	ZoomX             *float64 `json:"zoom_x,omitempty" jsonschema:"Preferred centered zoom X coordinate in coord_scale (cannot combine with crop_*)."`
 	ZoomY             *float64 `json:"zoom_y,omitempty" jsonschema:"Preferred centered zoom Y coordinate in coord_scale (cannot combine with crop_*)."`
@@ -78,18 +82,26 @@ type StateInput struct {
 
 // SequenceStep defines one atomic action inside desktop_sequence.
 type SequenceStep struct {
-	Type              string   `json:"type" jsonschema:"Atomic action type: click, double_click, right_click, drag, scroll, key, type, wait, or activate."`
+	Type              string   `json:"type" jsonschema:"Atomic action type: click, double_click, right_click, drag, scroll, key, type, wait, activate, click_text, or wait_for_text."`
 	X                 *float64 `json:"x,omitempty" jsonschema:"Target X coordinate in coord_scale."`
 	Y                 *float64 `json:"y,omitempty" jsonschema:"Target Y coordinate in coord_scale."`
 	EndX              *float64 `json:"end_x,omitempty" jsonschema:"Drag end X coordinate in coord_scale."`
 	EndY              *float64 `json:"end_y,omitempty" jsonschema:"Drag end Y coordinate in coord_scale."`
 	DX                *int     `json:"dx,omitempty" jsonschema:"Horizontal scroll steps (positive right, negative left)."`
 	DY                *int     `json:"dy,omitempty" jsonschema:"Vertical scroll steps (positive down, negative up)."`
-	Text              *string  `json:"text,omitempty" jsonschema:"Text to enter for type action (supports Chinese and terminal Ctrl+Shift+V)."`
+	Text              *string  `json:"text,omitempty" jsonschema:"Text for type, click_text, or wait_for_text action."`
 	Key               *string  `json:"key,omitempty" jsonschema:"Key combination for key action, e.g. ctrl+c, ctrl+shift+v, enter, esc."`
 	DurationMs        *int     `json:"duration_ms,omitempty" jsonschema:"Wait duration in ms for wait action (default 1000, max 10000)."`
 	WindowID          *uint32  `json:"window_id,omitempty" jsonschema:"Target window_id from desktop_windows for activate action."`
 	App               *string  `json:"app,omitempty" jsonschema:"Target app name, WM_CLASS, or title substring for activate action."`
+	MatchMode         string   `json:"match_mode,omitempty" jsonschema:"OCR match mode for click_text/wait_for_text: contains (default) or exact."`
+	Scope             string   `json:"scope,omitempty" jsonschema:"OCR scope for click_text/wait_for_text: window (default) or screen."`
+	Region            string   `json:"region,omitempty" jsonschema:"Optional region filter for click_text/wait_for_text: top, bottom, left, right, or center."`
+	Occurrence        *int     `json:"occurrence,omitempty" jsonschema:"Match index when multiple occurrences exist (0=first, -1=last). Omit to fail safely on ambiguity."`
+	OffsetX           *float64 `json:"offset_x,omitempty" jsonschema:"Optional X offset in coord_scale added to matched text center (e.g. click input field beside label)."`
+	OffsetY           *float64 `json:"offset_y,omitempty" jsonschema:"Optional Y offset in coord_scale added to matched text center."`
+	Button            string   `json:"button,omitempty" jsonschema:"Mouse button for click_text: left (default), double, or right."`
+	TimeoutMs         *int     `json:"timeout_ms,omitempty" jsonschema:"Timeout in ms for wait_for_text (default 5000, max 30000)."`
 	DelayMs           *int     `json:"delay_ms,omitempty" jsonschema:"Optional delay in ms after this step before the next step (default step_delay_ms, max 5000)."`
 	Reason            string   `json:"reason,omitempty" jsonschema:"Brief description of intent for audit logging."`
 	ConfirmDangerZone bool     `json:"confirm_danger_zone,omitempty" jsonschema:"Set true only after explicit human confirmation for a danger-zone click/drag."`
@@ -105,18 +117,26 @@ type SequenceInput struct {
 
 // ActionInput defines parameters for the desktop_action tool.
 type ActionInput struct {
-	Type              string   `json:"type" jsonschema:"Atomic action type: click, double_click, right_click, drag, scroll, key, type, wait, or activate."`
+	Type              string   `json:"type" jsonschema:"Atomic action type: click, double_click, right_click, drag, scroll, key, type, wait, activate, click_text, or wait_for_text."`
 	X                 *float64 `json:"x,omitempty" jsonschema:"Target X coordinate in the configured coord_scale."`
 	Y                 *float64 `json:"y,omitempty" jsonschema:"Target Y coordinate in the configured coord_scale."`
 	EndX              *float64 `json:"end_x,omitempty" jsonschema:"Drag end X coordinate in the configured coord_scale."`
 	EndY              *float64 `json:"end_y,omitempty" jsonschema:"Drag end Y coordinate in the configured coord_scale."`
 	DX                *int     `json:"dx,omitempty" jsonschema:"Horizontal scroll steps (positive right, negative left)."`
 	DY                *int     `json:"dy,omitempty" jsonschema:"Vertical scroll steps (positive down, negative up)."`
-	Text              *string  `json:"text,omitempty" jsonschema:"Text to enter for type action (supports Chinese and terminal Ctrl+Shift+V)."`
+	Text              *string  `json:"text,omitempty" jsonschema:"Text for type, click_text, or wait_for_text action."`
 	Key               *string  `json:"key,omitempty" jsonschema:"Key combination for key action (e.g. ctrl+c, ctrl+shift+v, enter, esc, page_down)."`
 	DurationMs        *int     `json:"duration_ms,omitempty" jsonschema:"Wait duration in milliseconds for wait action (default 1000, max 10000)."`
 	WindowID          *uint32  `json:"window_id,omitempty" jsonschema:"Target window_id from desktop_windows for activate action."`
 	App               *string  `json:"app,omitempty" jsonschema:"Target app name, WM_CLASS, or title substring for activate action."`
+	MatchMode         string   `json:"match_mode,omitempty" jsonschema:"OCR match mode for click_text/wait_for_text: contains (default) or exact."`
+	Scope             string   `json:"scope,omitempty" jsonschema:"OCR scope for click_text/wait_for_text: window (default) or screen."`
+	Region            string   `json:"region,omitempty" jsonschema:"Optional region filter for click_text/wait_for_text: top, bottom, left, right, or center."`
+	Occurrence        *int     `json:"occurrence,omitempty" jsonschema:"Match index when multiple occurrences exist (0=first, -1=last). Omit to fail safely on ambiguity."`
+	OffsetX           *float64 `json:"offset_x,omitempty" jsonschema:"Optional X offset in coord_scale added to matched text center."`
+	OffsetY           *float64 `json:"offset_y,omitempty" jsonschema:"Optional Y offset in coord_scale added to matched text center."`
+	Button            string   `json:"button,omitempty" jsonschema:"Mouse button for click_text: left (default), double, or right."`
+	TimeoutMs         *int     `json:"timeout_ms,omitempty" jsonschema:"Timeout in ms for wait_for_text (default 5000, max 30000)."`
 	Reason            string   `json:"reason,omitempty" jsonschema:"Brief description of intent for audit logging."`
 	IncludeScreenshot *bool    `json:"include_screenshot,omitempty" jsonschema:"Include post-action screenshot after UI stabilizes (default true)."`
 	Grid              *bool    `json:"grid,omitempty" jsonschema:"Overlay coordinate reference grid on the post-action screenshot."`
@@ -180,10 +200,12 @@ type statePayload struct {
 	ActiveWindow       x11.WindowInfo    `json:"active_window"`
 	ActiveWindowBounds *windowBoundsMeta `json:"active_window_bounds,omitempty"`
 	Screenshot         *screenshotMeta   `json:"screenshot,omitempty"`
+	OCR                []ocrTextEntry    `json:"ocr,omitempty"`
+	OCRScope           string            `json:"ocr_scope,omitempty"`
 }
 
 type actionPayload struct {
-	Status             string            `json:"status"` // ok | blocked | needs_confirmation | loop_guard | halted
+	Status             string            `json:"status"` // ok | blocked | needs_confirmation | loop_guard | not_found | ambiguous | halted
 	Outcome            string            `json:"outcome,omitempty"`
 	Reason             string            `json:"reason,omitempty"`
 	Hint               string            `json:"hint,omitempty"`
@@ -194,18 +216,20 @@ type actionPayload struct {
 	Cursor             cursorMeta        `json:"cursor"`
 	ActiveWindow       x11.WindowInfo    `json:"active_window"`
 	ActiveWindowBounds *windowBoundsMeta `json:"active_window_bounds,omitempty"`
+	OCR                *ocrLocateInfo    `json:"ocr,omitempty"`
 	Screenshot         *screenshotMeta   `json:"screenshot,omitempty"`
 }
 
 type sequenceStepResult struct {
-	Index  int    `json:"index"`
-	Action string `json:"action"`
-	Status string `json:"status"` // ok | blocked | needs_confirmation | halted | error
-	Reason string `json:"reason,omitempty"`
+	Index  int            `json:"index"`
+	Action string         `json:"action"`
+	Status string         `json:"status"` // ok | blocked | needs_confirmation | not_found | ambiguous | halted | error
+	Reason string         `json:"reason,omitempty"`
+	OCR    *ocrLocateInfo `json:"ocr,omitempty"`
 }
 
 type sequencePayload struct {
-	Status             string               `json:"status"` // ok | blocked | needs_confirmation | halted
+	Status             string               `json:"status"` // ok | blocked | needs_confirmation | not_found | ambiguous | halted
 	Outcome            string               `json:"outcome,omitempty"`
 	Reason             string               `json:"reason,omitempty"`
 	Hint               string               `json:"hint,omitempty"`
@@ -406,14 +430,19 @@ func (s *Server) serverInstructions() string {
 	case action.ScaleNormalized1:
 		coordHint = "normalized floats in [0.0, 1.0]"
 	}
+	ocrHint := ""
+	if s.deps.OCR != nil {
+		ocrHint = "(5) Local OCR is enabled: prefer click_text and wait_for_text inside desktop_sequence to chain multi-step labeled UI flows (e.g. [click_text, wait_for_text, click_text, type, key enter]) without extra turns; pass include_ocr=true on desktop_state to inspect all window text at once. "
+	}
 	return fmt.Sprintf(
 		"Controls the local Linux X11 primary monitor (%dx%d). Coordinate scale: %s (%s). "+
 			"Efficiency rules: (1) Call desktop_state once at the start; do NOT call desktop_state again right after desktop_action or desktop_sequence because they already return the updated screenshot. "+
 			"(2) Prefer desktop_sequence to batch deterministic multi-step actions (e.g. [click input, type text, key enter]) in ONE tool call instead of separate turns. "+
 			"(3) When tiny UI details are unclear, use desktop_state with zoom_x/zoom_y/zoom_radius and grid=true. "+
 			"(4) Use desktop_windows to discover running UI apps/windows (including minimized ones) and focus them via an activate step (app or window_id); do not use shell/xdotool for window management. "+
+			"%s"+
 			"If emergency stop is triggered by the user, immediately stop all desktop actions and report to the user.",
-		mon.Width, mon.Height, s.cfg.CoordScale, coordHint,
+		mon.Width, mon.Height, s.cfg.CoordScale, coordHint, ocrHint,
 	)
 }
 
@@ -640,6 +669,7 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 	if in.IncludeScreenshot != nil {
 		includeImg = *in.IncludeScreenshot
 	}
+	includeOCR := in.IncludeOCR != nil && *in.IncludeOCR
 	useGrid := s.cfg.GridOverlay
 	if in.Grid != nil {
 		useGrid = *in.Grid
@@ -670,7 +700,7 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 		defer wg.Done()
 		win, winErr = s.deps.Env.ActiveWindow()
 	}()
-	if includeImg {
+	if includeImg || includeOCR {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -697,6 +727,15 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 		Cursor:             s.formatCursor(cx, cy, mon, encW, encH),
 		ActiveWindow:       win,
 		ActiveWindowBounds: s.formatWindowBounds(win.Bounds, mon, encW, encH),
+	}
+
+	if includeOCR {
+		scan, err := s.runOCR(ctx, frame, mon, win, in.OCRScope)
+		if err != nil {
+			return nil, nil, err
+		}
+		payload.OCR = s.formatOCRItems(scan, mon, encW, encH)
+		payload.OCRScope = scan.Scope
 	}
 
 	var imgContent *mcp.ImageContent
@@ -765,6 +804,14 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 		DurationMs: in.DurationMs,
 		WindowID:   in.WindowID,
 		App:        in.App,
+		MatchMode:  in.MatchMode,
+		Scope:      in.Scope,
+		Region:     in.Region,
+		Occurrence: in.Occurrence,
+		OffsetX:    in.OffsetX,
+		OffsetY:    in.OffsetY,
+		Button:     in.Button,
+		TimeoutMs:  in.TimeoutMs,
 		Reason:     in.Reason,
 	}
 	if rawAct.Type == action.ActDone || rawAct.Type == action.ActFail {
@@ -840,8 +887,14 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 	}
 
 	// Create per-action cancellable context wired to emergency stop latch.
+	actTimeout := s.cfg.ActionTimeout
+	if act.Type == action.ActWaitForText && act.TimeoutMs != nil {
+		if need := time.Duration(*act.TimeoutMs)*time.Millisecond + 3*time.Second; need > actTimeout {
+			actTimeout = need
+		}
+	}
 	actCtx, actCancel := context.WithCancelCause(ctx)
-	timer := time.AfterFunc(s.cfg.ActionTimeout, func() {
+	timer := time.AfterFunc(actTimeout, func() {
 		actCancel(context.DeadlineExceeded)
 	})
 	defer timer.Stop()
@@ -869,93 +922,12 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 		actCancel(nil)
 	}()
 
-	if err := s.executeAction(actCtx, act, mon, win); err != nil {
-		if halted, reason := s.IsHalted(); halted || errors.Is(context.Cause(actCtx), runtime.ErrEmergencyStop) {
-			payload := actionPayload{
-				Status:     "halted",
-				Reason:     fmt.Sprintf("EMERGENCY STOP TRIGGERED during execution (%s). Stop all actions and report to the user.", reason),
-				CoordScale: string(s.cfg.CoordScale),
-			}
-			s.writeAudit("desktop_action", in, payload, start)
-			return buildToolResult(payload, nil, true), nil, nil
-		}
-		return nil, nil, fmt.Errorf("execute %s: %w", act.Type, err)
-	}
-
 	var postFrame *image.RGBA
 	postWin := win
 	payload := actionPayload{
 		Status:     "ok",
 		CoordScale: string(s.cfg.CoordScale),
 	}
-
-	if act.Type == action.ActWait {
-		payload.Outcome = "waited"
-		postFrame, _ = s.deps.Env.CapturePrimary()
-		postWin, _ = s.deps.Env.ActiveWindow()
-	} else {
-		postCX, postCY, _ := s.deps.Env.CursorPos()
-		waitRes, err := s.deps.Waiter.WaitAfterAction(
-			actCtx,
-			preFrame,
-			win,
-			act,
-			postCX-mon.X,
-			postCY-mon.Y,
-			func() (*image.RGBA, x11.WindowInfo, error) {
-				f, err := s.deps.Env.CapturePrimary()
-				if err != nil {
-					return nil, x11.WindowInfo{}, err
-				}
-				w, _ := s.deps.Env.ActiveWindow()
-				return f, w, nil
-			},
-		)
-		if err != nil {
-			if halted, reason := s.IsHalted(); halted || errors.Is(context.Cause(actCtx), runtime.ErrEmergencyStop) {
-				haltPayload := actionPayload{
-					Status:     "halted",
-					Reason:     fmt.Sprintf("EMERGENCY STOP TRIGGERED during verification (%s). Stop all actions and report to the user.", reason),
-					CoordScale: string(s.cfg.CoordScale),
-				}
-				s.writeAudit("desktop_action", in, haltPayload, start)
-				return buildToolResult(haltPayload, nil, true), nil, nil
-			}
-			return nil, nil, fmt.Errorf("wait after %s: %w", act.Type, err)
-		}
-
-		postFrame = waitRes.PostFrame
-		postWin = waitRes.PostWindow
-		payload.Outcome = string(waitRes.Outcome)
-		payload.PrePostRatio = waitRes.PrePostRatio
-		payload.WindowChanged = waitRes.WindowChanged
-		payload.WaitMs = waitRes.ElapsedMs
-
-		if waitRes.Outcome == runtime.OutcomeUnchanged {
-			s.consecutiveUnchanged++
-			if sig == s.lastUnchangedSig {
-				s.sameUnchangedCount++
-			} else {
-				s.lastUnchangedSig = sig
-				s.sameUnchangedCount = 1
-			}
-			if s.consecutiveUnchanged >= 2 {
-				payload.Hint = fmt.Sprintf(
-					"Last %d actions produced no visible UI change. Inspect the screenshot carefully, adjust coordinates (you can call desktop_state with grid=true or crop_x/y/w/h), or try another strategy.",
-					s.consecutiveUnchanged,
-				)
-			}
-		} else {
-			s.consecutiveUnchanged = 0
-			s.lastUnchangedSig = ""
-			s.sameUnchangedCount = 0
-		}
-	}
-
-	endCX, endCY, _ := s.deps.Env.CursorPos()
-	payload.Cursor = s.formatCursor(endCX, endCY, mon, encW, encH)
-	payload.ActiveWindow = postWin
-	payload.ActiveWindowBounds = s.formatWindowBounds(postWin.Bounds, mon, encW, encH)
 
 	includeImg := true
 	if in.IncludeScreenshot != nil {
@@ -965,6 +937,178 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 	if in.Grid != nil {
 		useGrid = *in.Grid
 	}
+
+	if act.Type == action.ActWaitForText {
+		matched, ocrInfo, lastFrame, lastWin, elapsedMs, err := s.executeWaitForText(actCtx, preFrame, act, mon, win, encW, encH)
+		if err != nil {
+			if halted, reason := s.IsHalted(); halted || errors.Is(context.Cause(actCtx), runtime.ErrEmergencyStop) {
+				haltPayload := actionPayload{
+					Status:     "halted",
+					Reason:     fmt.Sprintf("EMERGENCY STOP TRIGGERED during wait_for_text (%s). Stop all actions and report to the user.", reason),
+					CoordScale: string(s.cfg.CoordScale),
+				}
+				s.writeAudit("desktop_action", in, haltPayload, start)
+				return buildToolResult(haltPayload, nil, true), nil, nil
+			}
+			return nil, nil, fmt.Errorf("wait_for_text: %w", err)
+		}
+		postFrame = lastFrame
+		postWin = lastWin
+		payload.OCR = ocrInfo
+		payload.WaitMs = elapsedMs
+		if matched {
+			payload.Outcome = "matched"
+			s.consecutiveUnchanged = 0
+			s.lastUnchangedSig = ""
+			s.sameUnchangedCount = 0
+		} else {
+			payload.Status = "not_found"
+			payload.Outcome = "timeout"
+			payload.Reason = fmt.Sprintf("timed out waiting for text %q after %d ms", *act.Text, elapsedMs)
+			payload.Hint = "Target text did not appear before timeout. Inspect the screenshot to verify current UI state."
+		}
+	} else {
+		execAct := act
+		if act.Type == action.ActClickText {
+			resolved, ocrInfo, locStatus, locReason, locHint, err := s.resolveClickText(actCtx, preFrame, act, mon, win, encW, encH)
+			if err != nil {
+				return nil, nil, fmt.Errorf("click_text locate: %w", err)
+			}
+			payload.OCR = ocrInfo
+			if locStatus != "ok" {
+				payload.Status = locStatus
+				payload.Reason = locReason
+				payload.Hint = locHint
+				payload.Cursor = cur
+				payload.ActiveWindow = win
+				payload.ActiveWindowBounds = s.formatWindowBounds(win.Bounds, mon, encW, encH)
+				var imgContent *mcp.ImageContent
+				if includeImg && preFrame != nil {
+					if meta, ic, perr := s.prepareScreenshot(preFrame, mon, useGrid, nil, nil, nil, nil, "action"); perr == nil {
+						payload.Screenshot = meta
+						imgContent = ic
+					}
+				}
+				s.writeAudit("desktop_action", in, payload, start)
+				return buildToolResult(payload, imgContent, false), nil, nil
+			}
+			// Always gate the OCR-resolved coordinates through SafetyGate before clicking.
+			resolvedGate := s.deps.Safety.Evaluate(resolved)
+			switch resolvedGate.Verdict {
+			case runtime.VerdictBlock:
+				payload.Status = "blocked"
+				payload.Reason = resolvedGate.Reason
+				payload.Hint = "Resolved click_text target is blocked by safety policy."
+				payload.Cursor = cur
+				payload.ActiveWindow = win
+				payload.ActiveWindowBounds = s.formatWindowBounds(win.Bounds, mon, encW, encH)
+				s.writeAudit("desktop_action", in, payload, start)
+				return buildToolResult(payload, nil, false), nil, nil
+			case runtime.VerdictConfirm:
+				if s.cfg.AutoDenyHigh {
+					payload.Status = "blocked"
+					payload.Reason = "resolved click_text target auto-denied: " + resolvedGate.Reason
+					payload.Cursor = cur
+					payload.ActiveWindow = win
+					payload.ActiveWindowBounds = s.formatWindowBounds(win.Bounds, mon, encW, encH)
+					s.writeAudit("desktop_action", in, payload, start)
+					return buildToolResult(payload, nil, false), nil, nil
+				}
+				if !in.ConfirmDangerZone {
+					payload.Status = "needs_confirmation"
+					payload.Reason = resolvedGate.Reason
+					payload.Hint = "OCR target landed in a danger zone. Ask the human user for explicit confirmation before retrying with confirm_danger_zone=true."
+					payload.Cursor = cur
+					payload.ActiveWindow = win
+					payload.ActiveWindowBounds = s.formatWindowBounds(win.Bounds, mon, encW, encH)
+					s.writeAudit("desktop_action", in, payload, start)
+					return buildToolResult(payload, nil, false), nil, nil
+				}
+			}
+			execAct = resolved
+		}
+
+		if err := s.executeAction(actCtx, execAct, mon, win); err != nil {
+			if halted, reason := s.IsHalted(); halted || errors.Is(context.Cause(actCtx), runtime.ErrEmergencyStop) {
+				haltPayload := actionPayload{
+					Status:     "halted",
+					Reason:     fmt.Sprintf("EMERGENCY STOP TRIGGERED during execution (%s). Stop all actions and report to the user.", reason),
+					CoordScale: string(s.cfg.CoordScale),
+				}
+				s.writeAudit("desktop_action", in, haltPayload, start)
+				return buildToolResult(haltPayload, nil, true), nil, nil
+			}
+			return nil, nil, fmt.Errorf("execute %s: %w", execAct.Type, err)
+		}
+
+		if execAct.Type == action.ActWait {
+			payload.Outcome = "waited"
+			postFrame, _ = s.deps.Env.CapturePrimary()
+			postWin, _ = s.deps.Env.ActiveWindow()
+		} else {
+			postCX, postCY, _ := s.deps.Env.CursorPos()
+			waitRes, err := s.deps.Waiter.WaitAfterAction(
+				actCtx,
+				preFrame,
+				win,
+				execAct,
+				postCX-mon.X,
+				postCY-mon.Y,
+				func() (*image.RGBA, x11.WindowInfo, error) {
+					f, err := s.deps.Env.CapturePrimary()
+					if err != nil {
+						return nil, x11.WindowInfo{}, err
+					}
+					w, _ := s.deps.Env.ActiveWindow()
+					return f, w, nil
+				},
+			)
+			if err != nil {
+				if halted, reason := s.IsHalted(); halted || errors.Is(context.Cause(actCtx), runtime.ErrEmergencyStop) {
+					haltPayload := actionPayload{
+						Status:     "halted",
+						Reason:     fmt.Sprintf("EMERGENCY STOP TRIGGERED during verification (%s). Stop all actions and report to the user.", reason),
+						CoordScale: string(s.cfg.CoordScale),
+					}
+					s.writeAudit("desktop_action", in, haltPayload, start)
+					return buildToolResult(haltPayload, nil, true), nil, nil
+				}
+				return nil, nil, fmt.Errorf("wait after %s: %w", execAct.Type, err)
+			}
+
+			postFrame = waitRes.PostFrame
+			postWin = waitRes.PostWindow
+			payload.Outcome = string(waitRes.Outcome)
+			payload.PrePostRatio = waitRes.PrePostRatio
+			payload.WindowChanged = waitRes.WindowChanged
+			payload.WaitMs = waitRes.ElapsedMs
+
+			if waitRes.Outcome == runtime.OutcomeUnchanged {
+				s.consecutiveUnchanged++
+				if sig == s.lastUnchangedSig {
+					s.sameUnchangedCount++
+				} else {
+					s.lastUnchangedSig = sig
+					s.sameUnchangedCount = 1
+				}
+				if s.consecutiveUnchanged >= 2 {
+					payload.Hint = fmt.Sprintf(
+						"Last %d actions produced no visible UI change. Inspect the screenshot carefully, adjust coordinates (you can call desktop_state with grid=true or zoom_x/zoom_y), or try another strategy.",
+						s.consecutiveUnchanged,
+					)
+				}
+			} else {
+				s.consecutiveUnchanged = 0
+				s.lastUnchangedSig = ""
+				s.sameUnchangedCount = 0
+			}
+		}
+	}
+
+	endCX, endCY, _ := s.deps.Env.CursorPos()
+	payload.Cursor = s.formatCursor(endCX, endCY, mon, encW, encH)
+	payload.ActiveWindow = postWin
+	payload.ActiveWindowBounds = s.formatWindowBounds(postWin.Bounds, mon, encW, encH)
 
 	var imgContent *mcp.ImageContent
 	if includeImg && postFrame != nil {
@@ -1037,6 +1181,14 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 			DurationMs: st.DurationMs,
 			WindowID:   st.WindowID,
 			App:        st.App,
+			MatchMode:  st.MatchMode,
+			Scope:      st.Scope,
+			Region:     st.Region,
+			Occurrence: st.Occurrence,
+			OffsetX:    st.OffsetX,
+			OffsetY:    st.OffsetY,
+			Button:     st.Button,
+			TimeoutMs:  st.TimeoutMs,
 			Reason:     st.Reason,
 		}
 		if rawAct.Type == action.ActDone || rawAct.Type == action.ActFail {
@@ -1093,8 +1245,13 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 	}
 
 	seqTimeout := max(s.cfg.ActionTimeout, time.Duration(len(in.Steps))*5*time.Second)
-	if seqTimeout > 60*time.Second {
-		seqTimeout = 60 * time.Second
+	for _, a := range normalized {
+		if a.Type == action.ActWaitForText && a.TimeoutMs != nil {
+			seqTimeout += time.Duration(*a.TimeoutMs) * time.Millisecond
+		}
+	}
+	if seqTimeout > 90*time.Second {
+		seqTimeout = 90 * time.Second
 	}
 	actCtx, actCancel := context.WithCancelCause(ctx)
 	timer := time.AfterFunc(seqTimeout, func() {
@@ -1135,6 +1292,7 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 
 	curWin := preWin
 	var lastExecuted action.Action
+	var lastStepFrame *image.RGBA
 	hasExecuted := false
 
 	for i, act := range normalized {
@@ -1154,59 +1312,124 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 			}
 		}
 
-		gate := s.deps.Safety.Evaluate(act)
+		if act.Type == action.ActWaitForText {
+			stepFrame := preFrame
+			if i > 0 {
+				if f, ferr := s.deps.Env.CapturePrimary(); ferr == nil {
+					stepFrame = f
+				}
+				if w, werr := s.deps.Env.ActiveWindow(); werr == nil {
+					curWin = w
+				}
+			}
+			matched, ocrInfo, lastFrame, lastWin, elapsedMs, err := s.executeWaitForText(actCtx, stepFrame, act, mon, curWin, encW, encH)
+			if err != nil {
+				if halted, reason := s.IsHalted(); halted || errors.Is(context.Cause(actCtx), runtime.ErrEmergencyStop) {
+					payload.Status = "halted"
+					payload.Reason = fmt.Sprintf("EMERGENCY STOP TRIGGERED at step %d (%s). Stop all actions and report to the user.", i, reason)
+					results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "halted", Reason: reason})
+					break
+				}
+				return nil, nil, fmt.Errorf("execute sequence step %d (wait_for_text): %w", i, err)
+			}
+			curWin = lastWin
+			lastStepFrame = lastFrame
+			if !matched {
+				payload.Status = "not_found"
+				payload.Outcome = "timeout"
+				payload.Reason = fmt.Sprintf("step %d timed out waiting for text %q after %d ms", i, *act.Text, elapsedMs)
+				payload.Hint = "Target text did not appear before timeout. Inspect the returned screenshot to decide next steps."
+				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "not_found", Reason: payload.Reason, OCR: ocrInfo})
+				goto finalize
+			}
+			hasExecuted = true
+			lastExecuted = act
+			payload.CompletedSteps++
+			results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "ok", OCR: ocrInfo})
+			continue
+		}
+
+		execAct := act
+		var stepOCR *ocrLocateInfo
+		if act.Type == action.ActClickText {
+			stepFrame := preFrame
+			if i > 0 {
+				if f, ferr := s.deps.Env.CapturePrimary(); ferr == nil {
+					stepFrame = f
+				}
+				if w, werr := s.deps.Env.ActiveWindow(); werr == nil {
+					curWin = w
+				}
+			}
+			resolved, ocrInfo, locStatus, locReason, locHint, err := s.resolveClickText(actCtx, stepFrame, act, mon, curWin, encW, encH)
+			if err != nil {
+				return nil, nil, fmt.Errorf("execute sequence step %d (click_text): %w", i, err)
+			}
+			stepOCR = ocrInfo
+			lastStepFrame = stepFrame
+			if locStatus != "ok" {
+				payload.Status = locStatus
+				payload.Reason = fmt.Sprintf("step %d %s: %s", i, locStatus, locReason)
+				payload.Hint = locHint
+				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: locStatus, Reason: locReason, OCR: ocrInfo})
+				goto finalize
+			}
+			execAct = resolved
+		}
+
+		gate := s.deps.Safety.Evaluate(execAct)
 		switch gate.Verdict {
 		case runtime.VerdictBlock:
 			payload.Status = "blocked"
 			payload.Reason = fmt.Sprintf("step %d blocked: %s", i, gate.Reason)
 			payload.Hint = "This step is permanently blocked by safety policy. Do not retry it; choose a safe alternative."
-			results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "blocked", Reason: gate.Reason})
+			results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "blocked", Reason: gate.Reason, OCR: stepOCR})
 			goto finalize
 		case runtime.VerdictConfirm:
 			if s.cfg.AutoDenyHigh {
 				payload.Status = "blocked"
 				payload.Reason = fmt.Sprintf("step %d auto-denied: %s", i, gate.Reason)
 				payload.Hint = "Danger-zone actions are disabled in this session."
-				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "blocked", Reason: gate.Reason})
+				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "blocked", Reason: gate.Reason, OCR: stepOCR})
 				goto finalize
 			}
 			if !in.Steps[i].ConfirmDangerZone {
 				payload.Status = "needs_confirmation"
 				payload.Reason = fmt.Sprintf("step %d requires confirmation: %s", i, gate.Reason)
 				payload.Hint = "Ask the human user for explicit confirmation before retrying with confirm_danger_zone=true on that step."
-				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "needs_confirmation", Reason: gate.Reason})
+				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "needs_confirmation", Reason: gate.Reason, OCR: stepOCR})
 				goto finalize
 			}
 		}
 
 		// Refresh active window before text typing so terminal shortcut detection sees any focus switch from prior steps.
-		if act.Type == action.ActType && i > 0 {
+		if execAct.Type == action.ActType && i > 0 {
 			if w, err := s.deps.Env.ActiveWindow(); err == nil {
 				curWin = w
 			}
 		}
 
-		if err := s.executeAction(actCtx, act, mon, curWin); err != nil {
+		if err := s.executeAction(actCtx, execAct, mon, curWin); err != nil {
 			if halted, reason := s.IsHalted(); halted || errors.Is(context.Cause(actCtx), runtime.ErrEmergencyStop) {
 				payload.Status = "halted"
 				payload.Reason = fmt.Sprintf("EMERGENCY STOP TRIGGERED at step %d (%s). Stop all actions and report to the user.", i, reason)
-				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "halted", Reason: reason})
+				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "halted", Reason: reason, OCR: stepOCR})
 				break
 			}
-			return nil, nil, fmt.Errorf("execute sequence step %d (%s): %w", i, act.Type, err)
+			return nil, nil, fmt.Errorf("execute sequence step %d (%s): %w", i, execAct.Type, err)
 		}
 
 		hasExecuted = true
-		lastExecuted = act
+		lastExecuted = execAct
 		payload.CompletedSteps++
-		results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "ok"})
-		if act.Type == action.ActActivate {
+		results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "ok", OCR: stepOCR})
+		if execAct.Type == action.ActActivate {
 			if w, err := s.deps.Env.ActiveWindow(); err == nil {
 				curWin = w
 			}
 		}
 
-		if i < len(normalized)-1 && act.Type != action.ActWait {
+		if i < len(normalized)-1 && execAct.Type != action.ActWait {
 			delay := defaultStepDelay
 			if in.Steps[i].DelayMs != nil {
 				delay = time.Duration(*in.Steps[i].DelayMs) * time.Millisecond
@@ -1237,7 +1460,18 @@ finalize:
 
 	var postFrame *image.RGBA
 	postWin := curWin
-	if hasExecuted {
+	if payload.Status == "ok" && hasExecuted && lastExecuted.Type == action.ActWaitForText {
+		// Last step was a satisfied wait_for_text; skip redundant Waiter polling.
+		payload.Outcome = "matched"
+		postFrame = lastStepFrame
+		if postFrame == nil {
+			postFrame, _ = s.deps.Env.CapturePrimary()
+		}
+		postWin = curWin
+		s.consecutiveUnchanged = 0
+		s.lastUnchangedSig = ""
+		s.sameUnchangedCount = 0
+	} else if hasExecuted {
 		if lastExecuted.Type == action.ActWait {
 			payload.Outcome = "waited"
 			postFrame, _ = s.deps.Env.CapturePrimary()
@@ -1283,8 +1517,11 @@ finalize:
 			}
 		}
 	} else {
-		postFrame = preFrame
-		postWin = preWin
+		postFrame = lastStepFrame
+		if postFrame == nil {
+			postFrame = preFrame
+		}
+		postWin = curWin
 	}
 
 	endCX, endCY, _ := s.deps.Env.CursorPos()

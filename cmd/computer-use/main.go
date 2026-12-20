@@ -18,6 +18,7 @@ import (
 	"computer-use/internal/action"
 	"computer-use/internal/input"
 	"computer-use/internal/mcpserver"
+	"computer-use/internal/ocr"
 	"computer-use/internal/runtime"
 	"computer-use/internal/vision"
 	"computer-use/internal/x11"
@@ -403,6 +404,8 @@ func cmdMCP(args []string) error {
 	imageMode := fs.String("image-mode", mcpserver.ImageModeInline, "inline (MCP ImageContent) | file (temp file path)")
 	grid := fs.Bool("grid", false, "overlay coordinate reference grid on screenshots by default")
 	preserveClipboard := fs.Bool("preserve-clipboard", false, "backup and restore clipboard on type action (adds ~250ms per type)")
+	ocrURL := fs.String("ocr-url", envOr("CU_OCR_URL", ""), "optional local RapidOCR sidecar URL (e.g. http://127.0.0.1:18640)")
+	ocrMinScore := fs.Float64("ocr-min-score", 0.65, "minimum OCR confidence threshold [0..1]")
 	hotkey := fs.String("hotkey", envOr("CU_HOTKEY", "super+f12"), "emergency stop hotkey (empty to disable)")
 	autoDenyHigh := fs.Bool("auto-deny-high", false, "strictly block danger-zone actions even with confirm_danger_zone=true")
 	logDir := fs.String("log-dir", "", "optional directory for MCP session.jsonl audit log")
@@ -427,6 +430,18 @@ func cmdMCP(args []string) error {
 	textInj := input.NewClipboardTextInjector(backend, input.NewXselClipboardForDisplay(*display))
 	textInj.PreserveClipboard = *preserveClipboard
 
+	var ocrClient ocr.Recognizer
+	if strings.TrimSpace(*ocrURL) != "" {
+		oc, err := ocr.NewHTTPClient(ocr.ClientConfig{
+			Endpoint: *ocrURL,
+			MinScore: *ocrMinScore,
+		})
+		if err != nil {
+			return err
+		}
+		ocrClient = oc
+	}
+
 	srv, err := mcpserver.New(mcpserver.Config{
 		CoordScale:   action.CoordScale(*coordScale),
 		MaxImageDim:  *maxDim,
@@ -440,6 +455,7 @@ func cmdMCP(args []string) error {
 		Env:     conn,
 		Backend: backend,
 		Text:    textInj,
+		OCR:     ocrClient,
 		Safety:  runtime.NewSafetyGate(safetyCfg, nil, nil),
 		Waiter:  runtime.NewWaiter(runtime.DefaultWaitConfig()),
 		Logger:  logger,
@@ -470,6 +486,7 @@ func cmdMCP(args []string) error {
 		"max_dim", *maxDim,
 		"grid", *grid,
 		"image_mode", *imageMode,
+		"ocr_enabled", ocrClient != nil,
 		"hotkey", *hotkey,
 	)
 
