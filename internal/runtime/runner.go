@@ -316,7 +316,7 @@ func (r *Runner) Run(ctx context.Context, task string) (RunReport, error) {
 		consecutiveBlocked = 0
 
 		// Execute the approved action.
-		if err := r.executeAction(ctx, act, mon, preWin); err != nil {
+		if err := ExecuteAction(ctx, r.Backend, r.Text, act, mon, preWin); err != nil {
 			cause := ctxCauseOrErr(ctx, err)
 			entry.Outcome = "error"
 			entry.Note = cause.Error()
@@ -420,24 +420,32 @@ func (r *Runner) Run(ctx context.Context, task string) (RunReport, error) {
 	return report, nil
 }
 
-func (r *Runner) executeAction(ctx context.Context, act action.Action, mon x11.Monitor, win x11.WindowInfo) error {
+// ExecuteAction dispatches a validated Action to the input backend or text injector.
+func ExecuteAction(
+	ctx context.Context,
+	backend input.InputBackend,
+	textInj input.TextInjector,
+	act action.Action,
+	mon x11.Monitor,
+	win x11.WindowInfo,
+) error {
 	switch act.Type {
 	case action.ActClick:
 		px, py := action.NormToScreen(*act.X, *act.Y, mon.X, mon.Y, mon.Width, mon.Height)
-		return r.Backend.Click(ctx, px, py, input.ButtonLeft, 1)
+		return backend.Click(ctx, px, py, input.ButtonLeft, 1)
 
 	case action.ActDoubleClick:
 		px, py := action.NormToScreen(*act.X, *act.Y, mon.X, mon.Y, mon.Width, mon.Height)
-		return r.Backend.Click(ctx, px, py, input.ButtonLeft, 2)
+		return backend.Click(ctx, px, py, input.ButtonLeft, 2)
 
 	case action.ActRightClick:
 		px, py := action.NormToScreen(*act.X, *act.Y, mon.X, mon.Y, mon.Width, mon.Height)
-		return r.Backend.Click(ctx, px, py, input.ButtonRight, 1)
+		return backend.Click(ctx, px, py, input.ButtonRight, 1)
 
 	case action.ActDrag:
 		x1, y1 := action.NormToScreen(*act.X, *act.Y, mon.X, mon.Y, mon.Width, mon.Height)
 		x2, y2 := action.NormToScreen(*act.EndX, *act.EndY, mon.X, mon.Y, mon.Width, mon.Height)
-		return r.Backend.Drag(ctx, x1, y1, x2, y2, input.ButtonLeft, 250*time.Millisecond)
+		return backend.Drag(ctx, x1, y1, x2, y2, input.ButtonLeft, 250*time.Millisecond)
 
 	case action.ActScroll:
 		px, py := action.NormToScreen(*act.X, *act.Y, mon.X, mon.Y, mon.Width, mon.Height)
@@ -448,13 +456,13 @@ func (r *Runner) executeAction(ctx context.Context, act action.Action, mon x11.M
 		if act.DY != nil {
 			dy = *act.DY
 		}
-		return r.Backend.Scroll(ctx, px, py, dy, dx)
+		return backend.Scroll(ctx, px, py, dy, dx)
 
 	case action.ActKey:
-		return r.Backend.Key(ctx, *act.Key)
+		return backend.Key(ctx, *act.Key)
 
 	case action.ActType:
-		return r.Text.TypeText(ctx, *act.Text, win.WMClass)
+		return textInj.TypeText(ctx, *act.Text, win.WMClass)
 
 	case action.ActWait:
 		return sleepCtx(ctx, time.Duration(*act.DurationMs)*time.Millisecond)

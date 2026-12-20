@@ -68,6 +68,12 @@ func ParseJSON(raw string, scale CoordScale, imgW, imgH int) (Action, error) {
 		return Action{}, fmt.Errorf("unmarshal action json: %w", err)
 	}
 
+	return NormalizeAndValidate(act, scale, imgW, imgH)
+}
+
+// NormalizeAndValidate normalizes action type, coordinates, key combos, default wait duration,
+// and validates all semantic constraints.
+func NormalizeAndValidate(act Action, scale CoordScale, imgW, imgH int) (Action, error) {
 	act.Type = ActionType(strings.ToLower(strings.TrimSpace(string(act.Type))))
 
 	if err := act.normalizeCoords(scale, imgW, imgH); err != nil {
