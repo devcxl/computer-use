@@ -39,12 +39,14 @@ func (c *Conn) CaptureMonitor(mon Monitor) (*image.RGBA, error) {
 	}
 
 	// X11 ZPixmap on little-endian x86_64 24/32-bit screens is BGRX.
-	pix := img.Pix
+	// Pre-slicing lets the compiler eliminate per-iteration bounds checks.
+	pix := img.Pix[:expected:expected]
+	src := data[:expected:expected]
 	for i := 0; i < expected; i += 4 {
-		pix[i+0] = data[i+2] // R
-		pix[i+1] = data[i+1] // G
-		pix[i+2] = data[i+0] // B
-		pix[i+3] = 0xff      // A
+		pix[i+0] = src[i+2] // R
+		pix[i+1] = src[i+1] // G
+		pix[i+2] = src[i+0] // B
+		pix[i+3] = 0xff     // A
 	}
 	return img, nil
 }

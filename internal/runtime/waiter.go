@@ -30,23 +30,25 @@ type WaitResult struct {
 
 // WaitConfig tunes the two-stage stability and effectiveness detector.
 type WaitConfig struct {
-	InitialWait         time.Duration // Default 200ms
-	SlowActionWait      time.Duration // Default 400ms (double_click, enter)
-	PollInterval        time.Duration // Default 100ms
-	MaxWait             time.Duration // Default 2s
-	StableSamplesNeeded int           // Default 2 consecutive stable samples
+	InitialWait         time.Duration // Default 60ms
+	SlowActionWait      time.Duration // Default 180ms (double_click, enter, drag)
+	PollInterval        time.Duration // Default 40ms
+	MaxWait             time.Duration // Default 1200ms
+	FastMaxWait         time.Duration // Default 600ms (type, non-enter key, scroll)
+	StableSamplesNeeded int           // Default 2 consecutive stable samples (1 for fast actions)
 	PixelDeltaThreshold uint8         // Default 12 per RGB channel
 	ChangedRatioThresh  float64       // Default 0.001 (0.1% pixels)
 	CursorMaskRadius    int           // Default 16px (32x32 square around cursor)
 }
 
-// DefaultWaitConfig returns the recommended production WaitConfig from DESIGN.md.
+// DefaultWaitConfig returns tuned production defaults balancing responsiveness and stability.
 func DefaultWaitConfig() WaitConfig {
 	return WaitConfig{
-		InitialWait:         200 * time.Millisecond,
-		SlowActionWait:      400 * time.Millisecond,
-		PollInterval:        100 * time.Millisecond,
-		MaxWait:             2 * time.Second,
+		InitialWait:         60 * time.Millisecond,
+		SlowActionWait:      180 * time.Millisecond,
+		PollInterval:        40 * time.Millisecond,
+		MaxWait:             1200 * time.Millisecond,
+		FastMaxWait:         600 * time.Millisecond,
 		StableSamplesNeeded: 2,
 		PixelDeltaThreshold: 12,
 		ChangedRatioThresh:  0.001,
@@ -79,6 +81,9 @@ func NewWaiter(cfg WaitConfig) *Waiter {
 	if cfg.MaxWait <= 0 {
 		cfg.MaxWait = def.MaxWait
 	}
+	if cfg.FastMaxWait <= 0 {
+		cfg.FastMaxWait = min(cfg.MaxWait, def.FastMaxWait)
+	}
 	if cfg.StableSamplesNeeded <= 0 {
 		cfg.StableSamplesNeeded = def.StableSamplesNeeded
 	}
@@ -106,9 +111,18 @@ func (w *Waiter) WaitAfterAction(
 ) (WaitResult, error) {
 	start := time.Now()
 
+	isEnter := act.Type == action.ActKey && act.Key != nil && *act.Key == "enter"
+	isSlow := act.Type == action.ActDoubleClick || act.Type == action.ActDrag || isEnter
+	isFast := act.Type == action.ActType || act.Type == action.ActScroll || (act.Type == action.ActKey && !isEnter)
+
 	initial := w.Cfg.InitialWait
-	if act.Type == action.ActDoubleClick || (act.Type == action.ActKey && act.Key != nil && *act.Key == "enter") {
+	maxWait := w.Cfg.MaxWait
+	samplesNeeded := w.Cfg.StableSamplesNeeded
+	if isSlow {
 		initial = w.Cfg.SlowActionWait
+	} else if isFast {
+		maxWait = min(w.Cfg.MaxWait, w.Cfg.FastMaxWait)
+		samplesNeeded = 1
 	}
 
 	if err := sleepCtx(ctx, initial); err != nil {
@@ -126,7 +140,7 @@ func (w *Waiter) WaitAfterAction(
 		return WaitResult{}, err
 	}
 
-	deadline := start.Add(w.Cfg.MaxWait)
+	deadline := start.Add(maxWait)
 	stableCount := 0
 	stabilized := false
 
@@ -152,7 +166,7 @@ func (w *Waiter) WaitAfterAction(
 
 		if stepRatio < w.Cfg.ChangedRatioThresh {
 			stableCount++
-			if stableCount >= w.Cfg.StableSamplesNeeded {
+			if stableCount >= samplesNeeded {
 				stabilized = true
 				break
 			}
@@ -198,11 +212,9 @@ func DiffRatio(a, b *image.RGBA, ignoreRect image.Rectangle, pixelDelta uint8) f
 
 	hasIgnore := !ignoreRect.Empty()
 	delta := int(pixelDelta)
-	step := 1
-	if w >= 400 && h >= 400 {
-		// 2x2 subsampling cuts CPU work by 4x on HD/4K screens with negligible effect on 0.1% diff ratio.
-		step = 2
-	}
+	// Subsample proportionally to ~640px width (e.g. step=4 on 2560x1440, step=2 on 1280x720)
+	// so diffing a 1440p/4K frame takes <2ms without allocating a thumbnail copy.
+	step := max(1, w/640)
 
 	var total, changed int
 	for y := 0; y < h; y += step {

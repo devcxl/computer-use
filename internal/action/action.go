@@ -21,6 +21,7 @@ const (
 	ActKey         ActionType = "key"
 	ActType        ActionType = "type"
 	ActWait        ActionType = "wait"
+	ActActivate    ActionType = "activate"
 	ActDone        ActionType = "done"
 	ActFail        ActionType = "fail"
 )
@@ -51,6 +52,8 @@ type Action struct {
 	Text       *string    `json:"text,omitempty"`
 	Key        *string    `json:"key,omitempty"`
 	DurationMs *int       `json:"duration_ms,omitempty"`
+	WindowID   *uint32    `json:"window_id,omitempty"`
+	App        *string    `json:"app,omitempty"`
 	Thought    string     `json:"thought,omitempty"`
 	Reason     string     `json:"reason,omitempty"`
 }
@@ -263,6 +266,18 @@ func (a *Action) Validate() error {
 		}
 		return nil
 
+	case ActActivate:
+		hasWin := a.WindowID != nil && *a.WindowID != 0
+		hasApp := a.App != nil && strings.TrimSpace(*a.App) != ""
+		if !hasWin && !hasApp {
+			return fmt.Errorf("activate action requires window_id or non-empty app")
+		}
+		if a.App != nil {
+			trimmed := strings.TrimSpace(*a.App)
+			a.App = &trimmed
+		}
+		return nil
+
 	case ActDone, ActFail:
 		return nil
 
@@ -314,6 +329,12 @@ func (a Action) Signature() string {
 	}
 	if a.Text != nil {
 		fmt.Fprintf(&b, ":%q", *a.Text)
+	}
+	if a.App != nil {
+		fmt.Fprintf(&b, ":%q", *a.App)
+	}
+	if a.WindowID != nil && *a.WindowID != 0 {
+		fmt.Fprintf(&b, "#0x%x", *a.WindowID)
 	}
 	return b.String()
 }

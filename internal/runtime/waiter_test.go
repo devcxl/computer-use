@@ -110,6 +110,23 @@ func TestWaiterOutcomes(t *testing.T) {
 			t.Fatalf("expected changed via window switch, got %+v", res)
 		}
 	})
+
+	t.Run("fast_action_type_stabilizes_in_one_sample", func(t *testing.T) {
+		pre := solidFrame(100, 100, color.RGBA{0, 0, 0, 255})
+		post := solidFrame(100, 100, color.RGBA{200, 200, 200, 255})
+		samples := 0
+		txt := "hi"
+		res, err := w.WaitAfterAction(context.Background(), pre, winA, action.Action{Type: action.ActType, Text: &txt}, 0, 0, func() (*image.RGBA, x11.WindowInfo, error) {
+			samples++
+			return post, winA, nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if res.Outcome != OutcomeChanged || samples != 2 {
+			t.Fatalf("expected changed after 1 baseline + 1 stable sample (2 total), got outcome=%q samples=%d", res.Outcome, samples)
+		}
+	})
 }
 
 func TestSafetyGate(t *testing.T) {

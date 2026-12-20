@@ -47,6 +47,28 @@ func TestParseJSONAndScales(t *testing.T) {
 	}
 }
 
+func TestActivateValidationAndSignature(t *testing.T) {
+	app := " wechat "
+	act, err := NormalizeAndValidate(Action{Type: ActActivate, App: &app}, ScaleGrid1000, 896, 504)
+	if err != nil {
+		t.Fatalf("valid activate app rejected: %v", err)
+	}
+	if act.App == nil || *act.App != "wechat" {
+		t.Fatalf("expected trimmed app, got %v", act.App)
+	}
+	if _, err := NormalizeAndValidate(Action{Type: ActActivate}, ScaleGrid1000, 896, 504); err == nil {
+		t.Fatalf("expected error when activate has neither window_id nor app")
+	}
+	id := uint32(42)
+	act, err = NormalizeAndValidate(Action{Type: ActActivate, WindowID: &id}, ScaleGrid1000, 896, 504)
+	if err != nil {
+		t.Fatalf("valid activate window_id rejected: %v", err)
+	}
+	if act.Signature() != "activate#0x2a" {
+		t.Fatalf("unexpected signature %q", act.Signature())
+	}
+}
+
 func TestValidateRejectsInvalid(t *testing.T) {
 	badCases := []string{
 		`{"type":"click","x":1.2,"y":0.5}`,

@@ -45,10 +45,11 @@ func TestClipboardTextInjectorTerminalAndRestore(t *testing.T) {
 	cb := &fakeClipboard{content: "user-original-clip", has: true}
 	be := &fakeBackend{}
 	inj := &ClipboardTextInjector{
-		Backend:      be,
-		Clipboard:    cb,
-		PrePasteWait: time.Millisecond,
-		PasteSettle:  time.Millisecond,
+		Backend:           be,
+		Clipboard:         cb,
+		PreserveClipboard: true,
+		PrePasteWait:      time.Millisecond,
+		PasteSettle:       time.Millisecond,
 	}
 
 	// Terminal should receive ctrl+shift+v and restore original clipboard.
@@ -71,5 +72,31 @@ func TestClipboardTextInjectorTerminalAndRestore(t *testing.T) {
 	}
 	if len(be.keys) != 2 || be.keys[1] != "ctrl+v" {
 		t.Fatalf("expected ctrl+v for GUI app, got %v", be.keys)
+	}
+}
+
+func TestClipboardTextInjectorFastModeNoRestore(t *testing.T) {
+	cb := &fakeClipboard{content: "old", has: true}
+	be := &fakeBackend{}
+	inj := &ClipboardTextInjector{
+		Backend:           be,
+		Clipboard:         cb,
+		PreserveClipboard: false,
+		PrePasteWait:      time.Millisecond,
+		PasteSettle:       500 * time.Millisecond, // must be skipped in fast mode
+	}
+
+	start := time.Now()
+	if err := inj.TypeText(context.Background(), "你好", "wechat"); err != nil {
+		t.Fatalf("TypeText fast mode failed: %v", err)
+	}
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("fast mode should skip PasteSettle sleep")
+	}
+	if len(cb.writes) != 1 || cb.writes[0] != "你好" {
+		t.Fatalf("fast mode should only write clipboard once, got %v", cb.writes)
+	}
+	if len(be.keys) != 1 || be.keys[0] != "ctrl+v" {
+		t.Fatalf("expected ctrl+v, got %v", be.keys)
 	}
 }

@@ -116,12 +116,13 @@ func IsTerminalWindow(wmClass string) bool {
 }
 
 // ClipboardTextInjector implements TextInjector using clipboard paste with terminal
-// shortcut special-casing and asynchronous clipboard restoration.
+// shortcut special-casing and optional asynchronous clipboard restoration.
 type ClipboardTextInjector struct {
-	Backend      InputBackend
-	Clipboard    Clipboard
-	PasteSettle  time.Duration // Delay after paste before restoring prior clipboard (default 180ms)
-	PrePasteWait time.Duration // Delay after writing clipboard before sending paste (default 30ms)
+	Backend           InputBackend
+	Clipboard         Clipboard
+	PreserveClipboard bool          // Backup & restore prior clipboard (adds 2 xsel calls + PasteSettle)
+	PrePasteWait      time.Duration // Delay after writing clipboard before sending paste (default 15ms)
+	PasteSettle       time.Duration // Delay after paste before restoring prior clipboard (default 120ms)
 }
 
 // NewClipboardTextInjector creates a TextInjector with sensible X11 defaults.
@@ -130,18 +131,19 @@ func NewClipboardTextInjector(backend InputBackend, cb Clipboard) *ClipboardText
 		cb = NewXselClipboard()
 	}
 	return &ClipboardTextInjector{
-		Backend:      backend,
-		Clipboard:    cb,
-		PrePasteWait: 30 * time.Millisecond,
-		PasteSettle:  180 * time.Millisecond,
+		Backend:           backend,
+		Clipboard:         cb,
+		PreserveClipboard: true,
+		PrePasteWait:      15 * time.Millisecond,
+		PasteSettle:       120 * time.Millisecond,
 	}
 }
 
 var _ TextInjector = (*ClipboardTextInjector)(nil)
 
-// TypeText injects text into the active window by backing up the clipboard,
-// pasting with ctrl+shift+v (for terminals) or ctrl+v (for GUI apps), waiting
-// for X11 async SelectionRequest completion, and restoring the prior clipboard.
+// TypeText injects text into the active window by writing the clipboard and sending
+// ctrl+shift+v (for terminals) or ctrl+v (for GUI apps). When PreserveClipboard is enabled,
+// it backs up the prior clipboard and restores it after PasteSettle.
 func (t *ClipboardTextInjector) TypeText(ctx context.Context, text string, windowClass string) error {
 	if text == "" {
 		return nil
@@ -150,9 +152,14 @@ func (t *ClipboardTextInjector) TypeText(ctx context.Context, text string, windo
 		return err
 	}
 
-	prev, hadPrev, err := t.Clipboard.Read(ctx)
-	if err != nil {
-		return fmt.Errorf("backup clipboard: %w", err)
+	var prev string
+	var hadPrev bool
+	if t.PreserveClipboard {
+		var err error
+		prev, hadPrev, err = t.Clipboard.Read(ctx)
+		if err != nil {
+			return fmt.Errorf("backup clipboard: %w", err)
+		}
 	}
 
 	if err := t.Clipboard.Write(ctx, text); err != nil {
@@ -160,13 +167,13 @@ func (t *ClipboardTextInjector) TypeText(ctx context.Context, text string, windo
 	}
 
 	// Ensure previous clipboard content is restored even if paste fails or ctx cancels.
-	defer func() {
-		if hadPrev {
+	if t.PreserveClipboard && hadPrev {
+		defer func() {
 			restoreCtx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 			defer cancel()
 			_ = t.Clipboard.Write(restoreCtx, prev)
-		}
-	}()
+		}()
+	}
 
 	if err := sleepDuration(ctx, t.PrePasteWait); err != nil {
 		return err
@@ -180,6 +187,9 @@ func (t *ClipboardTextInjector) TypeText(ctx context.Context, text string, windo
 		return fmt.Errorf("send paste combo %q: %w", pasteCombo, err)
 	}
 
+	if !t.PreserveClipboard {
+		return nil
+	}
 	return sleepDuration(ctx, t.PasteSettle)
 }
 

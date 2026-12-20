@@ -34,9 +34,18 @@ type Conn struct {
 
 	Monitor Monitor
 
-	atomNetActiveWindow xproto.Atom
-	atomNetWMName       xproto.Atom
-	atomUTF8String      xproto.Atom
+	atomNetActiveWindow  xproto.Atom
+	atomNetWMName        xproto.Atom
+	atomUTF8String       xproto.Atom
+	atomNetClientList    xproto.Atom
+	atomNetStackingList  xproto.Atom
+	atomNetWMState       xproto.Atom
+	atomNetWMStateHidden xproto.Atom
+	atomNetWMPID         xproto.Atom
+	atomNetWMWindowType  xproto.Atom
+	atomWindowTypeDock   xproto.Atom
+	atomWindowTypeDesk   xproto.Atom
+	atomWmState          xproto.Atom
 
 	mu      sync.Mutex
 	keymap  map[xproto.Keysym]KeyMapping
@@ -130,6 +139,33 @@ func (c *Conn) initAtoms() error {
 		return err
 	}
 	if c.atomUTF8String, err = c.internAtom("UTF8_STRING"); err != nil {
+		return err
+	}
+	if c.atomNetClientList, err = c.internAtom("_NET_CLIENT_LIST"); err != nil {
+		return err
+	}
+	if c.atomNetStackingList, err = c.internAtom("_NET_CLIENT_LIST_STACKING"); err != nil {
+		return err
+	}
+	if c.atomNetWMState, err = c.internAtom("_NET_WM_STATE"); err != nil {
+		return err
+	}
+	if c.atomNetWMStateHidden, err = c.internAtom("_NET_WM_STATE_HIDDEN"); err != nil {
+		return err
+	}
+	if c.atomNetWMPID, err = c.internAtom("_NET_WM_PID"); err != nil {
+		return err
+	}
+	if c.atomNetWMWindowType, err = c.internAtom("_NET_WM_WINDOW_TYPE"); err != nil {
+		return err
+	}
+	if c.atomWindowTypeDock, err = c.internAtom("_NET_WM_WINDOW_TYPE_DOCK"); err != nil {
+		return err
+	}
+	if c.atomWindowTypeDesk, err = c.internAtom("_NET_WM_WINDOW_TYPE_DESKTOP"); err != nil {
+		return err
+	}
+	if c.atomWmState, err = c.internAtom("WM_STATE"); err != nil {
 		return err
 	}
 	return nil

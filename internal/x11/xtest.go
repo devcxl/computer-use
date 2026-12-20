@@ -38,9 +38,9 @@ func buttonDetail(btn input.MouseButton) (byte, error) {
 	}
 }
 
-func (b *XTestBackend) fakeMotion(x, y int) error {
+func (b *XTestBackend) fakeMotion(x, y int) {
 	// Detail=0 means absolute screen coordinates in XTEST MotionNotify.
-	return xtest.FakeInputChecked(
+	xtest.FakeInput(
 		b.conn.X,
 		xproto.MotionNotify,
 		0,
@@ -49,15 +49,15 @@ func (b *XTestBackend) fakeMotion(x, y int) error {
 		int16(x),
 		int16(y),
 		0,
-	).Check()
+	)
 }
 
-func (b *XTestBackend) fakeButton(press bool, detail byte) error {
+func (b *XTestBackend) fakeButton(press bool, detail byte) {
 	evType := byte(xproto.ButtonRelease)
 	if press {
 		evType = xproto.ButtonPress
 	}
-	return xtest.FakeInputChecked(
+	xtest.FakeInput(
 		b.conn.X,
 		evType,
 		detail,
@@ -66,15 +66,15 @@ func (b *XTestBackend) fakeButton(press bool, detail byte) error {
 		0,
 		0,
 		0,
-	).Check()
+	)
 }
 
-func (b *XTestBackend) fakeKey(press bool, kc xproto.Keycode) error {
+func (b *XTestBackend) fakeKey(press bool, kc xproto.Keycode) {
 	evType := byte(xproto.KeyRelease)
 	if press {
 		evType = xproto.KeyPress
 	}
-	return xtest.FakeInputChecked(
+	xtest.FakeInput(
 		b.conn.X,
 		evType,
 		byte(kc),
@@ -83,7 +83,11 @@ func (b *XTestBackend) fakeKey(press bool, kc xproto.Keycode) error {
 		0,
 		0,
 		0,
-	).Check()
+	)
+}
+
+func (b *XTestBackend) sync() {
+	b.conn.X.Sync()
 }
 
 func (b *XTestBackend) Move(ctx context.Context, x, y int) error {
@@ -92,7 +96,9 @@ func (b *XTestBackend) Move(ctx context.Context, x, y int) error {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.fakeMotion(x, y)
+	b.fakeMotion(x, y)
+	b.sync()
+	return nil
 }
 
 func (b *XTestBackend) MouseDown(ctx context.Context, x, y int, btn input.MouseButton) error {
@@ -105,10 +111,10 @@ func (b *XTestBackend) MouseDown(ctx context.Context, x, y int, btn input.MouseB
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if err := b.fakeMotion(x, y); err != nil {
-		return err
-	}
-	return b.fakeButton(true, detail)
+	b.fakeMotion(x, y)
+	b.fakeButton(true, detail)
+	b.sync()
+	return nil
 }
 
 func (b *XTestBackend) MouseUp(ctx context.Context, x, y int, btn input.MouseButton) error {
@@ -121,10 +127,10 @@ func (b *XTestBackend) MouseUp(ctx context.Context, x, y int, btn input.MouseBut
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if err := b.fakeMotion(x, y); err != nil {
-		return err
-	}
-	return b.fakeButton(false, detail)
+	b.fakeMotion(x, y)
+	b.fakeButton(false, detail)
+	b.sync()
+	return nil
 }
 
 func (b *XTestBackend) Click(ctx context.Context, x, y int, btn input.MouseButton, count int) error {
@@ -139,10 +145,8 @@ func (b *XTestBackend) Click(ctx context.Context, x, y int, btn input.MouseButto
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if err := b.fakeMotion(x, y); err != nil {
-		return err
-	}
-	if err := waitCtx(ctx, 15*time.Millisecond); err != nil {
+	b.fakeMotion(x, y)
+	if err := waitCtx(ctx, 5*time.Millisecond); err != nil {
 		return err
 	}
 
@@ -150,20 +154,16 @@ func (b *XTestBackend) Click(ctx context.Context, x, y int, btn input.MouseButto
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := b.fakeButton(true, detail); err != nil {
-			return err
-		}
-		errWait := waitCtx(ctx, 25*time.Millisecond)
+		b.fakeButton(true, detail)
+		errWait := waitCtx(ctx, 12*time.Millisecond)
 		// Always release the button even if cancelled mid-click.
-		relErr := b.fakeButton(false, detail)
+		b.fakeButton(false, detail)
+		b.sync()
 		if errWait != nil {
 			return errWait
 		}
-		if relErr != nil {
-			return relErr
-		}
 		if i < count-1 {
-			if err := waitCtx(ctx, 50*time.Millisecond); err != nil {
+			if err := waitCtx(ctx, 40*time.Millisecond); err != nil {
 				return err
 			}
 		}
@@ -173,7 +173,7 @@ func (b *XTestBackend) Click(ctx context.Context, x, y int, btn input.MouseButto
 
 func (b *XTestBackend) Drag(ctx context.Context, x1, y1, x2, y2 int, btn input.MouseButton, duration time.Duration) error {
 	if duration <= 0 {
-		duration = 250 * time.Millisecond
+		duration = 200 * time.Millisecond
 	}
 	detail, err := buttonDetail(btn)
 	if err != nil {
@@ -186,18 +186,15 @@ func (b *XTestBackend) Drag(ctx context.Context, x1, y1, x2, y2 int, btn input.M
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := b.fakeMotion(x1, y1); err != nil {
+	b.fakeMotion(x1, y1)
+	if err := waitCtx(ctx, 8*time.Millisecond); err != nil {
 		return err
 	}
-	if err := waitCtx(ctx, 15*time.Millisecond); err != nil {
-		return err
-	}
-	if err := b.fakeButton(true, detail); err != nil {
-		return err
-	}
+	b.fakeButton(true, detail)
 	// Always release button on exit or cancellation so pointer never gets stuck pressed.
 	defer func() {
-		_ = b.fakeButton(false, detail)
+		b.fakeButton(false, detail)
+		b.sync()
 	}()
 
 	steps := int(duration / (16 * time.Millisecond))
@@ -213,12 +210,10 @@ func (b *XTestBackend) Drag(ctx context.Context, x1, y1, x2, y2 int, btn input.M
 		t := float64(i) / float64(steps)
 		cx := int(math.Round(float64(x1) + t*float64(x2-x1)))
 		cy := int(math.Round(float64(y1) + t*float64(y2-y1)))
-		if err := b.fakeMotion(cx, cy); err != nil {
-			return err
-		}
+		b.fakeMotion(cx, cy)
 	}
 
-	return waitCtx(ctx, 20*time.Millisecond)
+	return waitCtx(ctx, 10*time.Millisecond)
 }
 
 func (b *XTestBackend) Scroll(ctx context.Context, x, y, dy, dx int) error {
@@ -228,9 +223,7 @@ func (b *XTestBackend) Scroll(ctx context.Context, x, y, dy, dx int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := b.fakeMotion(x, y); err != nil {
-		return err
-	}
+	b.fakeMotion(x, y)
 
 	emitSteps := func(count int, negBtn, posBtn byte) error {
 		if count == 0 {
@@ -249,14 +242,12 @@ func (b *XTestBackend) Scroll(ctx context.Context, x, y, dy, dx int) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := b.fakeButton(true, btn); err != nil {
-				return err
-			}
-			if err := b.fakeButton(false, btn); err != nil {
-				return err
-			}
-			if err := waitCtx(ctx, 15*time.Millisecond); err != nil {
-				return err
+			b.fakeButton(true, btn)
+			b.fakeButton(false, btn)
+			if i < n-1 {
+				if err := waitCtx(ctx, 6*time.Millisecond); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -264,9 +255,12 @@ func (b *XTestBackend) Scroll(ctx context.Context, x, y, dy, dx int) error {
 
 	// X11 scroll buttons: 4=up (dy<0), 5=down (dy>0), 6=left (dx<0), 7=right (dx>0).
 	if err := emitSteps(dy, 4, 5); err != nil {
+		b.sync()
 		return err
 	}
-	return emitSteps(dx, 6, 7)
+	err := emitSteps(dx, 6, 7)
+	b.sync()
+	return err
 }
 
 func (b *XTestBackend) Key(ctx context.Context, combo string) error {
@@ -322,40 +316,34 @@ func (b *XTestBackend) Key(ctx context.Context, combo string) error {
 	pressed := make([]xproto.Keycode, 0, len(modKeycodes))
 	defer func() {
 		for i := len(pressed) - 1; i >= 0; i-- {
-			_ = b.fakeKey(false, pressed[i])
+			b.fakeKey(false, pressed[i])
 		}
+		b.sync()
 	}()
 
 	for _, kc := range modKeycodes {
-		if err := b.fakeKey(true, kc); err != nil {
-			return err
-		}
+		b.fakeKey(true, kc)
 		pressed = append(pressed, kc)
-		if err := waitCtx(ctx, 10*time.Millisecond); err != nil {
+		if err := waitCtx(ctx, 4*time.Millisecond); err != nil {
 			return err
 		}
 	}
 
 	if mainKC != 0 {
-		if err := b.fakeKey(true, mainKC); err != nil {
-			return err
-		}
-		errWait := waitCtx(ctx, 20*time.Millisecond)
-		relErr := b.fakeKey(false, mainKC)
+		b.fakeKey(true, mainKC)
+		errWait := waitCtx(ctx, 10*time.Millisecond)
+		b.fakeKey(false, mainKC)
 		if errWait != nil {
 			return errWait
 		}
-		if relErr != nil {
-			return relErr
-		}
 	} else {
 		// Standalone modifier press (e.g., "super"): brief hold before deferred release.
-		if err := waitCtx(ctx, 30*time.Millisecond); err != nil {
+		if err := waitCtx(ctx, 20*time.Millisecond); err != nil {
 			return err
 		}
 	}
 
-	return waitCtx(ctx, 15*time.Millisecond)
+	return waitCtx(ctx, 5*time.Millisecond)
 }
 
 func (b *XTestBackend) Close() error {
