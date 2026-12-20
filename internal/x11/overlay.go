@@ -38,18 +38,53 @@ func CropNormalized(src *image.RGBA, x0, y0, x1, y1 float64) (*image.RGBA, error
 	return dst, nil
 }
 
+// ZoomToMinMaxDim scales a cropped region up to improve legibility for small UI targets
+// (up to maxScale times and never exceeding targetMaxDim on its longest side), or scales down
+// via ResizeMaxDim if it already exceeds targetMaxDim.
+func ZoomToMinMaxDim(src *image.RGBA, targetMaxDim int, maxScale float64) *image.RGBA {
+	if src == nil {
+		return nil
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 || targetMaxDim <= 0 {
+		return ResizeMaxDim(src, targetMaxDim)
+	}
+	longSide := max(w, h)
+	if longSide >= targetMaxDim {
+		return ResizeMaxDim(src, targetMaxDim)
+	}
+	if maxScale <= 1.0 {
+		return src
+	}
+	scale := float64(targetMaxDim) / float64(longSide)
+	if scale > maxScale {
+		scale = maxScale
+	}
+	nw := max(1, int(math.Round(float64(w)*scale)))
+	nh := max(1, int(math.Round(float64(h)*scale)))
+	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	draw.BiLinear.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
+	return dst
+}
+
 // DrawCoordGrid returns a copy of src with a subtle translucent coordinate grid and
 // edge axis labels spanning [xMin..xMax] horizontally and [yMin..yMax] vertically.
-// It never mutates src so Waiter frame-diff baselines stay untouched.
+// It adapts division counts to image size so edge tick badges never overlap, and
+// never mutates src so Waiter frame-diff baselines stay untouched.
 func DrawCoordGrid(src *image.RGBA, xMin, yMin, xMax, yMax float64, divisions int) *image.RGBA {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	draw.Copy(dst, image.Point{}, src, b, draw.Src, nil)
 
-	if divisions <= 1 || w < 32 || h < 32 {
+	if divisions <= 1 || w < 48 || h < 48 {
 		return dst
 	}
+
+	// Ensure adjacent tick badges have enough room to avoid overlapping text.
+	xDivs := min(divisions, max(2, w/56))
+	yDivs := min(divisions, max(2, h/40))
 
 	lineColor := color.RGBA{R: 255, G: 64, B: 64, A: 110}
 	bgColor := color.RGBA{R: 15, G: 15, B: 20, A: 190}
@@ -65,8 +100,8 @@ func DrawCoordGrid(src *image.RGBA, xMin, yMin, xMax, yMax float64, divisions in
 	xSpan := xMax - xMin
 	ySpan := yMax - yMin
 
-	for i := 1; i < divisions; i++ {
-		t := float64(i) / float64(divisions)
+	for i := 1; i < xDivs; i++ {
+		t := float64(i) / float64(xDivs)
 		x := int(math.Round(t * float64(w-1)))
 		for y := 0; y < h; y++ {
 			blendPixel(dst, x, y, lineColor)
@@ -75,8 +110,8 @@ func DrawCoordGrid(src *image.RGBA, xMin, yMin, xMax, yMax float64, divisions in
 		drawBadge(dst, x+3, 4, label, bgColor, fgColor)
 	}
 
-	for i := 1; i < divisions; i++ {
-		t := float64(i) / float64(divisions)
+	for i := 1; i < yDivs; i++ {
+		t := float64(i) / float64(yDivs)
 		y := int(math.Round(t * float64(h-1)))
 		for x := 0; x < w; x++ {
 			blendPixel(dst, x, y, lineColor)

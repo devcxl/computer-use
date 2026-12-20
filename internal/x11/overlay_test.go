@@ -62,3 +62,19 @@ func TestDrawCoordGridDoesNotMutateSource(t *testing.T) {
 		t.Fatalf("expected grid overlay pixels to be drawn")
 	}
 }
+
+func TestZoomToMinMaxDim(t *testing.T) {
+	small := image.NewRGBA(image.Rect(0, 0, 100, 50))
+	zoomed := ZoomToMinMaxDim(small, 768, 3.0)
+	// Capped at 3x -> 300x150.
+	if zoomed.Bounds().Dx() != 300 || zoomed.Bounds().Dy() != 150 {
+		t.Fatalf("expected 300x150 (3x cap), got %v", zoomed.Bounds())
+	}
+
+	medium := image.NewRGBA(image.Rect(0, 0, 400, 200))
+	zoomed2 := ZoomToMinMaxDim(medium, 600, 3.0)
+	// Scaled to targetMaxDim=600 -> 600x300.
+	if zoomed2.Bounds().Dx() != 600 || zoomed2.Bounds().Dy() != 300 {
+		t.Fatalf("expected 600x300, got %v", zoomed2.Bounds())
+	}
+}
