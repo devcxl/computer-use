@@ -17,9 +17,11 @@ import (
 
 	"computer-use/internal/action"
 	"computer-use/internal/input"
+	"computer-use/internal/mcpserver"
 	"computer-use/internal/runtime"
 	"computer-use/internal/vision"
 	"computer-use/internal/x11"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func main() {
@@ -36,6 +38,8 @@ func main() {
 		err = cmdSmoke(os.Args[2:])
 	case "run":
 		err = cmdRun(os.Args[2:])
+	case "mcp":
+		err = cmdMCP(os.Args[2:])
 	case "-h", "--help", "help":
 		printUsage()
 		return
@@ -58,6 +62,7 @@ Usage:
   computer-use probe [flags]         M0 environment probe (monitor, window, cursor, screenshot, xsel)
   computer-use smoke [flags]         M1 end-to-end smoke test (terminal + ASCII/Chinese + verify + logs)
   computer-use run [flags] <task>    Run cloud VLM desktop automation loop
+  computer-use mcp [flags]           Run stdio MCP server for external agents (Claude Code, Cursor, etc.)
 
 Environment variables (for run):
   CU_BASE_URL       OpenAI-compatible API base URL (e.g. https://.../v1)
@@ -382,6 +387,91 @@ func cmdRun(args []string) error {
 		return err
 	}
 	return nil
+}
+
+func cmdMCP(args []string) error {
+	// Never write logs to stdout in stdio MCP mode.
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	slog.SetDefault(logger)
+
+	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+	fs.SetOutput(os.Stderr)
+	display := fs.String("display", "", "X11 display (default: $DISPLAY)")
+	coordScale := fs.String("coord-scale", envOr("CU_COORD_SCALE", string(action.ScaleGrid1000)), "grid_1000 | pixel | normalized_1")
+	maxDim := fs.Int("max-dim", 1024, "max screenshot dimension for MCP responses")
+	imgFormat := fs.String("image-format", envOr("CU_IMAGE_FORMAT", "jpeg"), "jpeg | png")
+	jpegQuality := fs.Int("jpeg-quality", 80, "JPEG quality 1-100")
+	imageMode := fs.String("image-mode", mcpserver.ImageModeInline, "inline (MCP ImageContent) | file (temp file path)")
+	grid := fs.Bool("grid", false, "overlay 10x10 coordinate reference grid on screenshots by default")
+	hotkey := fs.String("hotkey", envOr("CU_HOTKEY", "super+f12"), "emergency stop hotkey (empty to disable)")
+	autoDenyHigh := fs.Bool("auto-deny-high", false, "strictly block danger-zone actions even with confirm_danger_zone=true")
+	logDir := fs.String("log-dir", "", "optional directory for MCP session.jsonl audit log")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	conn, err := x11.Open(*display)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	baseCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSig()
+
+	backend := x11.NewXTestBackend(conn)
+	defer backend.Close()
+
+	safetyCfg := runtime.DefaultSafetyConfig()
+	safetyCfg.AutoDenyHigh = *autoDenyHigh
+
+	srv, err := mcpserver.New(mcpserver.Config{
+		CoordScale:   action.CoordScale(*coordScale),
+		MaxImageDim:  *maxDim,
+		ImageFormat:  *imgFormat,
+		JPEGQuality:  *jpegQuality,
+		ImageMode:    *imageMode,
+		GridOverlay:  *grid,
+		AutoDenyHigh: *autoDenyHigh,
+		LogDir:       *logDir,
+	}, mcpserver.Dependencies{
+		Env:     conn,
+		Backend: backend,
+		Text:    input.NewClipboardTextInjector(backend, input.NewXselClipboardForDisplay(*display)),
+		Safety:  runtime.NewSafetyGate(safetyCfg, nil, nil),
+		Waiter:  runtime.NewWaiter(runtime.DefaultWaitConfig()),
+		Logger:  logger,
+	})
+	if err != nil {
+		return err
+	}
+	defer srv.Close()
+
+	// Watch emergency stop on an independent child context: triggering emergency stop latches
+	// the MCP session as halted WITHOUT killing the server process (preventing client auto-restart).
+	watchCtx, watchCancel := context.WithCancel(baseCtx)
+	waitWatch, err := conn.WatchEmergencyStop(watchCtx, *hotkey, 5, 30*time.Millisecond, func(reason string) {
+		srv.TriggerEmergencyStop(reason)
+	})
+	if err != nil {
+		watchCancel()
+		return err
+	}
+	defer func() {
+		watchCancel()
+		waitWatch()
+	}()
+
+	logger.Info("computer-use MCP server listening on stdio",
+		"monitor", fmt.Sprintf("%dx%d", conn.Monitor.Width, conn.Monitor.Height),
+		"coord_scale", *coordScale,
+		"max_dim", *maxDim,
+		"grid", *grid,
+		"image_mode", *imageMode,
+		"hotkey", *hotkey,
+	)
+
+	return srv.MCP().Run(baseCtx, &mcp.StdioTransport{})
 }
 
 func withDisplayEnv(env []string, display string) []string {
