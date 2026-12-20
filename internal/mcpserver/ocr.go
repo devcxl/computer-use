@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"computer-use/internal/a11y"
 	"computer-use/internal/action"
 	"computer-use/internal/ocr"
 	"computer-use/internal/runtime"
@@ -45,9 +46,17 @@ type ocrScanResult struct {
 	OffY   int
 }
 
+type limitRecognizer interface {
+	RecognizeWithLimit(ctx context.Context, img *image.RGBA, limitSide int) (ocr.Result, error)
+}
+
 func (s *Server) runOCR(ctx context.Context, frame *image.RGBA, mon x11.Monitor, win x11.WindowInfo, scope string) (ocrScanResult, error) {
+	return s.runOCRWithLimit(ctx, frame, mon, win, scope, -1)
+}
+
+func (s *Server) runOCRWithLimit(ctx context.Context, frame *image.RGBA, mon x11.Monitor, win x11.WindowInfo, scope string, limitSide int) (ocrScanResult, error) {
 	if s.deps.OCR == nil {
-		return ocrScanResult{}, fmt.Errorf("OCR sidecar is not configured (start with -ocr-url http://127.0.0.1:18640 or CU_OCR_URL)")
+		return ocrScanResult{}, fmt.Errorf("OCR is not enabled (run 'computer-use ocr-init' once and restart MCP, or pass -ocr-url)")
 	}
 	if frame == nil {
 		return ocrScanResult{}, fmt.Errorf("nil frame for OCR")
@@ -83,7 +92,19 @@ func (s *Server) runOCR(ctx context.Context, frame *image.RGBA, mon x11.Monitor,
 		effScope = "screen"
 	}
 
-	res, err := s.deps.OCR.Recognize(ctx, targetImg)
+	var (
+		res ocr.Result
+		err error
+	)
+	if limitSide >= 0 {
+		if lr, ok := s.deps.OCR.(limitRecognizer); ok {
+			res, err = lr.RecognizeWithLimit(ctx, targetImg, limitSide)
+		} else {
+			res, err = s.deps.OCR.Recognize(ctx, targetImg)
+		}
+	} else {
+		res, err = s.deps.OCR.Recognize(ctx, targetImg)
+	}
 	if err != nil {
 		return ocrScanResult{}, err
 	}
@@ -96,6 +117,45 @@ func (s *Server) runOCR(ctx context.Context, frame *image.RGBA, mon x11.Monitor,
 		ImgH:   targetImg.Bounds().Dy(),
 		OffX:   offX,
 		OffY:   offY,
+	}, nil
+}
+
+// runOCRInRect runs OCR directly on a cropped native-resolution sub-rectangle of frame.
+func (s *Server) runOCRInRect(ctx context.Context, frame *image.RGBA, rect image.Rectangle, mon x11.Monitor, limitSide int) (ocrScanResult, error) {
+	if s.deps.OCR == nil {
+		return ocrScanResult{}, fmt.Errorf("OCR is not enabled (run 'computer-use ocr-init' once and restart MCP, or pass -ocr-url)")
+	}
+	if frame == nil {
+		return ocrScanResult{}, fmt.Errorf("nil frame for OCR")
+	}
+	b := frame.Bounds()
+	clamped := rect.Intersect(b)
+	if clamped.Dx() < 8 || clamped.Dy() < 8 {
+		return ocrScanResult{Scope: "crop"}, nil
+	}
+	sub := image.NewRGBA(image.Rect(0, 0, clamped.Dx(), clamped.Dy()))
+	draw.Copy(sub, image.Point{}, frame, clamped, draw.Src, nil)
+
+	var (
+		res ocr.Result
+		err error
+	)
+	if lr, ok := s.deps.OCR.(limitRecognizer); ok {
+		res, err = lr.RecognizeWithLimit(ctx, sub, limitSide)
+	} else {
+		res, err = s.deps.OCR.Recognize(ctx, sub)
+	}
+	if err != nil {
+		return ocrScanResult{}, err
+	}
+	return ocrScanResult{
+		Items:  res.Items,
+		Scope:  "crop",
+		Cached: res.Cached,
+		ImgW:   sub.Bounds().Dx(),
+		ImgH:   sub.Bounds().Dy(),
+		OffX:   clamped.Min.X - b.Min.X,
+		OffY:   clamped.Min.Y - b.Min.Y,
 	}, nil
 }
 
@@ -146,17 +206,77 @@ func (s *Server) resolveClickText(
 	win x11.WindowInfo,
 	encW, encH int,
 ) (resolved action.Action, info *ocrLocateInfo, status string, reason string, hint string, err error) {
-	scan, err := s.runOCR(ctx, frame, mon, win, act.Scope)
-	if err != nil {
-		return action.Action{}, nil, "", "", "", err
+	if s.deps.OCR == nil && s.deps.A11y == nil {
+		return action.Action{}, nil, "", "", "", fmt.Errorf("OCR is not enabled (run 'computer-use ocr-init' once and restart MCP, or pass -ocr-url)")
 	}
 
-	cand, cands, matchErr := ocr.Match(scan.Items, scan.ImgW, scan.ImgH, ocr.Query{
+	query := ocr.Query{
 		Text:       *act.Text,
 		MatchMode:  act.MatchMode,
 		Region:     act.Region,
 		Occurrence: act.Occurrence,
-	})
+	}
+
+	var (
+		scan     ocrScanResult
+		cand     ocr.Candidate
+		cands    []ocr.Candidate
+		matchErr error
+	)
+
+	if s.deps.OCR != nil {
+		scan, err = s.runOCR(ctx, frame, mon, win, act.Scope)
+		if err != nil {
+			return action.Action{}, nil, "", "", "", err
+		}
+		cand, cands, matchErr = ocr.Match(scan.Items, scan.ImgW, scan.ImgH, query)
+
+		// If not found on a wide window (>1280px), retry once at higher detection resolution (1600)
+		// to catch tiny 11-13px web/form labels before falling back to AT-SPI2 or failing.
+		var nfCheck *ocr.NotFoundError
+		if errors.As(matchErr, &nfCheck) && max(scan.ImgW, scan.ImgH) > 1280 {
+			if _, ok := s.deps.OCR.(limitRecognizer); ok {
+				if hiScan, hiErr := s.runOCRWithLimit(ctx, frame, mon, win, act.Scope, 1600); hiErr == nil {
+					if hiCand, hiCands, hiMatchErr := ocr.Match(hiScan.Items, hiScan.ImgW, hiScan.ImgH, query); hiMatchErr == nil || !errors.As(hiMatchErr, &nfCheck) {
+						scan = hiScan
+						cand = hiCand
+						cands = hiCands
+						matchErr = hiMatchErr
+					}
+				}
+			}
+		}
+	} else {
+		matchErr = &ocr.NotFoundError{QueryText: *act.Text}
+	}
+
+	// Fallback to AT-SPI2 accessibility labels (catches icon buttons with aria-label/tooltip like "复制" or "更多操作").
+	var nfFallback *ocr.NotFoundError
+	if (s.deps.OCR == nil || errors.As(matchErr, &nfFallback)) && s.deps.A11y != nil {
+		if elems, aErr := s.deps.A11y.QueryWindow(ctx, win, image.Rectangle{}); aErr == nil && len(elems) > 0 {
+			baseRect := image.Rect(mon.X, mon.Y, mon.X+frame.Bounds().Dx(), mon.Y+frame.Bounds().Dy())
+			offX, offY := 0, 0
+			if win.Bounds != nil && win.Bounds.Width > 0 && win.Bounds.Height > 0 && strings.ToLower(strings.TrimSpace(act.Scope)) != "screen" {
+				baseRect = image.Rect(win.Bounds.X, win.Bounds.Y, win.Bounds.X+win.Bounds.Width, win.Bounds.Y+win.Bounds.Height)
+				offX = win.Bounds.X - mon.X
+				offY = win.Bounds.Y - mon.Y
+			}
+			aCand, aCands, aMatchErr := a11y.Match(elems, baseRect, query)
+			if aMatchErr == nil || !errors.As(aMatchErr, &nfFallback) {
+				scan = ocrScanResult{
+					Scope: "a11y",
+					ImgW:  baseRect.Dx(),
+					ImgH:  baseRect.Dy(),
+					OffX:  offX,
+					OffY:  offY,
+				}
+				cand = aCand
+				cands = aCands
+				matchErr = aMatchErr
+			}
+		}
+	}
+
 	if matchErr != nil {
 		var ambErr *ocr.AmbiguousError
 		if errors.As(matchErr, &ambErr) {
@@ -173,9 +293,9 @@ func (s *Server) resolveClickText(
 		}
 		var nfErr *ocr.NotFoundError
 		if errors.As(matchErr, &nfErr) {
-			h := "Text not found in active window OCR. Try scope=\"screen\", inspect the screenshot, or use zoom_x/zoom_y + click."
+			h := "Text not found in active window OCR/a11y. Try scope=\"screen\", or use desktop_state with zoom_x/zoom_y (which auto-marks clickable targets with mark_id)."
 			if scan.Scope == "screen" {
-				h = "Text not found on screen. Inspect the screenshot or use zoom_x/zoom_y + click."
+				h = "Text not found on screen. Inspect the screenshot or use desktop_state with zoom_x/zoom_y (auto-marks targets with mark_id)."
 			}
 			return action.Action{},
 				&ocrLocateInfo{Scope: scan.Scope, Cached: scan.Cached},
@@ -251,7 +371,7 @@ func (s *Server) executeWaitForText(
 	encW, encH int,
 ) (matched bool, info *ocrLocateInfo, lastFrame *image.RGBA, lastWin x11.WindowInfo, elapsedMs int64, err error) {
 	if s.deps.OCR == nil {
-		return false, nil, initialFrame, initialWin, 0, fmt.Errorf("OCR sidecar is not configured (start with -ocr-url http://127.0.0.1:18640 or CU_OCR_URL)")
+		return false, nil, initialFrame, initialWin, 0, fmt.Errorf("OCR is not enabled (run 'computer-use ocr-init' once and restart MCP, or pass -ocr-url)")
 	}
 
 	start := time.Now()

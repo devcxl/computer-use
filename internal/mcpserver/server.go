@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"computer-use/internal/a11y"
 	"computer-use/internal/action"
 	"computer-use/internal/input"
 	"computer-use/internal/ocr"
@@ -54,24 +55,29 @@ func DefaultConfig() Config {
 	}
 }
 
-// Dependencies wires desktop IO, safety gate, post-action waiter, and optional OCR into the MCP server.
+// Dependencies wires desktop IO, safety gate, post-action waiter, and optional OCR/a11y/clipboard into the MCP server.
 type Dependencies struct {
-	Env     runtime.DesktopEnv
-	Backend input.InputBackend
-	Text    input.TextInjector
-	OCR     ocr.Recognizer // Optional local RapidOCR sidecar client
-	Safety  *runtime.SafetyGate
-	Waiter  *runtime.Waiter
-	Logger  *slog.Logger
+	Env       runtime.DesktopEnv
+	Backend   input.InputBackend
+	Text      input.TextInjector
+	Clipboard input.Clipboard // Optional X11 clipboard reader for desktop_state(include_clipboard=true)
+	OCR       ocr.Recognizer  // Optional embedded ONNX or HTTP OCR engine
+	A11y      a11y.Provider   // Optional Linux AT-SPI2 accessibility tree provider
+	Safety    *runtime.SafetyGate
+	Waiter    *runtime.Waiter
+	Logger    *slog.Logger
 }
 
 // StateInput defines parameters for the desktop_state tool.
 type StateInput struct {
-	IncludeScreenshot *bool    `json:"include_screenshot,omitempty" jsonschema:"Include screenshot image (default true). Set false to inspect active window/cursor without image tokens."`
-	IncludeOCR        *bool    `json:"include_ocr,omitempty" jsonschema:"Run local OCR and return structured text entries with coordinates in coord_scale (requires -ocr-url; default false)."`
-	OCRScope          string   `json:"ocr_scope,omitempty" jsonschema:"OCR capture scope when include_ocr=true: window (default, active window only) or screen (full monitor)."`
+	IncludeScreenshot *bool    `json:"include_screenshot,omitempty" jsonschema:"Include screenshot image (default true). Set false to inspect active window/cursor/clipboard/UI without image tokens."`
+	IncludeOCR        *bool    `json:"include_ocr,omitempty" jsonschema:"Run local OCR and return structured text entries with coordinates in coord_scale. When zoom_*/crop_* is set, runs native-resolution OCR on the cropped region (default false)."`
+	IncludeMarks      *bool    `json:"include_marks,omitempty" jsonschema:"Detect clickable targets (AT-SPI2 controls, OCR text, and visual icons/switches), draw Set-of-Mark numbered badges ([1],[2],...) on the screenshot, and return marks with mark_id (defaults to true when zoom_*/crop_* is set, false otherwise)."`
+	IncludeUI         *bool    `json:"include_ui,omitempty" jsonschema:"Query Linux AT-SPI2 accessibility tree for the active window to return structured interactive controls with role, checked/expanded state, and current input value (default false)."`
+	IncludeClipboard  *bool    `json:"include_clipboard,omitempty" jsonschema:"Read current X11 clipboard text (truncated to 8KB; default false so secrets are not exposed unless explicitly requested)."`
+	OCRScope          string   `json:"ocr_scope,omitempty" jsonschema:"OCR capture scope when include_ocr=true on uncropped view: window (default, active window only) or screen (full monitor)."`
 	Grid              *bool    `json:"grid,omitempty" jsonschema:"Overlay a coordinate reference grid on the returned screenshot (defaults to server -grid setting)."`
-	ZoomX             *float64 `json:"zoom_x,omitempty" jsonschema:"Preferred centered zoom X coordinate in coord_scale (cannot combine with crop_*)."`
+	ZoomX             *float64 `json:"zoom_x,omitempty" jsonschema:"Preferred centered zoom X coordinate in coord_scale (cannot combine with crop_*). Auto-enables Set-of-Mark badges unless include_marks=false."`
 	ZoomY             *float64 `json:"zoom_y,omitempty" jsonschema:"Preferred centered zoom Y coordinate in coord_scale (cannot combine with crop_*)."`
 	ZoomRadius        *float64 `json:"zoom_radius,omitempty" jsonschema:"Half-size of centered zoom box in coord_scale (default 150 for grid_1000/pixel, 0.15 for normalized_1)."`
 	CropX             *float64 `json:"crop_x,omitempty" jsonschema:"Optional exact crop top-left X in coord_scale."`
@@ -83,6 +89,7 @@ type StateInput struct {
 // SequenceStep defines one atomic action inside desktop_sequence.
 type SequenceStep struct {
 	Type              string   `json:"type" jsonschema:"Atomic action type: click, double_click, right_click, drag, scroll, key, type, wait, activate, click_text, or wait_for_text."`
+	MarkID            *int     `json:"mark_id,omitempty" jsonschema:"Target mark ID from the latest desktop_state marks/ui_elements or unchanged nearby_targets (replaces x/y for click, double_click, right_click)."`
 	X                 *float64 `json:"x,omitempty" jsonschema:"Target X coordinate in coord_scale."`
 	Y                 *float64 `json:"y,omitempty" jsonschema:"Target Y coordinate in coord_scale."`
 	EndX              *float64 `json:"end_x,omitempty" jsonschema:"Drag end X coordinate in coord_scale."`
@@ -118,6 +125,7 @@ type SequenceInput struct {
 // ActionInput defines parameters for the desktop_action tool.
 type ActionInput struct {
 	Type              string   `json:"type" jsonschema:"Atomic action type: click, double_click, right_click, drag, scroll, key, type, wait, activate, click_text, or wait_for_text."`
+	MarkID            *int     `json:"mark_id,omitempty" jsonschema:"Target mark ID from the latest desktop_state marks/ui_elements or unchanged nearby_targets (replaces x/y for click, double_click, right_click)."`
 	X                 *float64 `json:"x,omitempty" jsonschema:"Target X coordinate in the configured coord_scale."`
 	Y                 *float64 `json:"y,omitempty" jsonschema:"Target Y coordinate in the configured coord_scale."`
 	EndX              *float64 `json:"end_x,omitempty" jsonschema:"Drag end X coordinate in the configured coord_scale."`
@@ -202,6 +210,9 @@ type statePayload struct {
 	Screenshot         *screenshotMeta   `json:"screenshot,omitempty"`
 	OCR                []ocrTextEntry    `json:"ocr,omitempty"`
 	OCRScope           string            `json:"ocr_scope,omitempty"`
+	Marks              []uiMarkEntry     `json:"marks,omitempty"`
+	UIElements         []uiMarkEntry     `json:"ui_elements,omitempty"`
+	Clipboard          *string           `json:"clipboard,omitempty"`
 }
 
 type actionPayload struct {
@@ -217,6 +228,7 @@ type actionPayload struct {
 	ActiveWindow       x11.WindowInfo    `json:"active_window"`
 	ActiveWindowBounds *windowBoundsMeta `json:"active_window_bounds,omitempty"`
 	OCR                *ocrLocateInfo    `json:"ocr,omitempty"`
+	NearbyTargets      []uiMarkEntry     `json:"nearby_targets,omitempty"`
 	Screenshot         *screenshotMeta   `json:"screenshot,omitempty"`
 }
 
@@ -270,10 +282,11 @@ type Server struct {
 	// execMu serializes desktop actions and captures so parallel LLM tool calls never collide.
 	execMu sync.Mutex
 
-	// Loop-guard counters (protected by execMu).
+	// Loop-guard counters & cached Set-of-Mark targets (protected by execMu).
 	consecutiveUnchanged int
 	lastUnchangedSig     string
 	sameUnchangedCount   int
+	lastMarks            map[int]cachedMark
 
 	// Emergency stop latch (protected by haltMu).
 	haltMu       sync.Mutex
@@ -431,15 +444,15 @@ func (s *Server) serverInstructions() string {
 		coordHint = "normalized floats in [0.0, 1.0]"
 	}
 	ocrHint := ""
-	if s.deps.OCR != nil {
-		ocrHint = "(5) Local OCR is enabled: prefer click_text and wait_for_text inside desktop_sequence to chain multi-step labeled UI flows (e.g. [click_text, wait_for_text, click_text, type, key enter]) without extra turns; pass include_ocr=true on desktop_state to inspect all window text at once. "
+	if s.deps.OCR != nil || s.deps.A11y != nil {
+		ocrHint = "(5) Semantic locating is enabled: prefer click_text and wait_for_text inside desktop_sequence for labeled controls (click_text also falls back to AT-SPI2 aria-labels for icon buttons); pass include_ocr=true or include_ui=true (for switch/checkbox/input state) on desktop_state. "
 	}
 	return fmt.Sprintf(
 		"Controls the local Linux X11 primary monitor (%dx%d). Coordinate scale: %s (%s). "+
 			"Efficiency rules: (1) Call desktop_state once at the start; do NOT call desktop_state again right after desktop_action or desktop_sequence because they already return the updated screenshot. "+
-			"(2) Prefer desktop_sequence to batch deterministic multi-step actions (e.g. [click input, type text, key enter]) in ONE tool call instead of separate turns. "+
-			"(3) When tiny UI details are unclear, use desktop_state with zoom_x/zoom_y/zoom_radius and grid=true. "+
-			"(4) Use desktop_windows to discover running UI apps/windows (including minimized ones) and focus them via an activate step (app or window_id); do not use shell/xdotool for window management. "+
+			"(2) Prefer desktop_sequence to batch deterministic multi-step actions (e.g. [click_text, type, key enter]) in ONE tool call. "+
+			"(3) For tiny icon buttons or toggle switches, call desktop_state with zoom_x/zoom_y (it auto-draws Set-of-Mark numbered badges [1],[2],... and returns exact marks), then click using mark_id instead of estimating coordinates; if a click returns outcome=unchanged with nearby_targets, click the matching nearby mark_id directly without zooming. "+
+			"(4) Use desktop_windows + activate to focus apps; when copying secrets across apps, paste directly with key ctrl+v rather than reading into context (use desktop_state include_clipboard=true only if you must inspect clipboard text). "+
 			"%s"+
 			"If emergency stop is triggered by the user, immediately stop all desktop actions and report to the user.",
 		mon.Width, mon.Height, s.cfg.CoordScale, coordHint, ocrHint,
@@ -483,10 +496,10 @@ func (s *Server) registerTools() {
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name: "desktop_action",
 		Description: fmt.Sprintf(
-			"Execute one atomic X11 desktop action (click, double_click, right_click, drag, scroll, key, type, wait, activate), "+
+			"Execute one atomic X11 desktop action (click, double_click, right_click, drag, scroll, key, type, wait, activate, click_text, wait_for_text), "+
 				"wait for UI stability, and return verification outcome plus updated screenshot. "+
-				"For 2+ deterministic consecutive steps (e.g. click + type + enter), prefer desktop_sequence. "+
-				"activate focuses/restores an existing window via app (WM_CLASS/title) or window_id from desktop_windows. Coordinates use coord_scale=%q.",
+				"For tiny icons/switches from zoom marks or unchanged nearby_targets, pass mark_id instead of x/y. "+
+				"For 2+ deterministic consecutive steps, prefer desktop_sequence. Coordinates use coord_scale=%q.",
 			s.cfg.CoordScale,
 		),
 		Annotations: &mcp.ToolAnnotations{
@@ -500,7 +513,7 @@ func (s *Server) registerTools() {
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name: "desktop_sequence",
 		Description: fmt.Sprintf(
-			"Execute a batch of 1..20 atomic X11 actions consecutively in ONE round-trip (e.g. [click input, type text, key enter] or [activate app, click, type, key]) "+
+			"Execute a batch of 1..20 atomic X11 actions consecutively in ONE round-trip (click/mark_id, click_text, wait_for_text, type, key, activate, scroll, drag, wait) "+
 				"with safety checks on every step, no intermediate screenshots, and ONE final UI stabilization + screenshot at the end. "+
 				"Strongly preferred over multiple single desktop_action turns. Coordinates use coord_scale=%q.",
 			s.cfg.CoordScale,
@@ -670,6 +683,8 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 		includeImg = *in.IncludeScreenshot
 	}
 	includeOCR := in.IncludeOCR != nil && *in.IncludeOCR
+	includeUI := in.IncludeUI != nil && *in.IncludeUI
+	includeClipboard := in.IncludeClipboard != nil && *in.IncludeClipboard
 	useGrid := s.cfg.GridOverlay
 	if in.Grid != nil {
 		useGrid = *in.Grid
@@ -679,6 +694,14 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 	cropX, cropY, cropW, cropH, err := s.resolveCropOrZoom(in, encW, encH)
 	if err != nil {
 		return nil, nil, err
+	}
+	hasCrop := cropX != nil || cropY != nil || cropW != nil || cropH != nil
+
+	// Auto-enable Set-of-Mark numbered badges on zoomed/cropped views so VLMs can click tiny
+	// icons/switches via mark_id instead of visually estimating grid coordinates.
+	includeMarks := hasCrop
+	if in.IncludeMarks != nil {
+		includeMarks = *in.IncludeMarks
 	}
 
 	// Run independent X11 queries concurrently (xgb.Conn is goroutine-safe).
@@ -700,7 +723,7 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 		defer wg.Done()
 		win, winErr = s.deps.Env.ActiveWindow()
 	}()
-	if includeImg || includeOCR {
+	if includeImg || includeOCR || includeMarks {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -729,18 +752,79 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 		ActiveWindowBounds: s.formatWindowBounds(win.Bounds, mon, encW, encH),
 	}
 
+	// Resolve pixel crop rect in frame coordinates when zoom/crop is active.
+	var cropRect image.Rectangle
+	if hasCrop && frame != nil {
+		cr, cerr := s.computeCropPixelRect(frame, encW, encH, cropX, cropY, cropW, cropH)
+		if cerr != nil {
+			return nil, nil, cerr
+		}
+		cropRect = cr
+	}
+
+	var cropOCRScan *ocrScanResult
 	if includeOCR {
-		scan, err := s.runOCR(ctx, frame, mon, win, in.OCRScope)
-		if err != nil {
-			return nil, nil, err
+		var (
+			scan ocrScanResult
+			oerr error
+		)
+		if hasCrop && !cropRect.Empty() {
+			// Run native-resolution OCR on the zoomed/cropped region instead of downscaled full screen.
+			scan, oerr = s.runOCRInRect(ctx, frame, cropRect, mon, 0)
+			if oerr == nil {
+				cropOCRScan = &scan
+			}
+		} else {
+			scan, oerr = s.runOCR(ctx, frame, mon, win, in.OCRScope)
+		}
+		if oerr != nil {
+			return nil, nil, oerr
 		}
 		payload.OCR = s.formatOCRItems(scan, mon, encW, encH)
 		payload.OCRScope = scan.Scope
 	}
 
+	var overlayMarks []x11.OverlayMark
+	if includeMarks && frame != nil {
+		targetRect := frame.Bounds()
+		if hasCrop && !cropRect.Empty() {
+			targetRect = cropRect
+		}
+		entries, overlays, cache := s.buildRegionMarks(ctx, frame, targetRect, mon, win, encW, encH, cropOCRScan, nil, 28)
+		if len(entries) > 0 {
+			payload.Marks = entries
+			overlayMarks = overlays
+			s.lastMarks = cache
+		}
+	}
+
+	if includeUI {
+		uiElems, uiCache, uerr := s.buildWindowUIElements(ctx, mon, win, encW, encH)
+		if uerr != nil {
+			s.deps.Logger.Warn("AT-SPI2 UI query failed", "err", uerr)
+		} else if len(uiElems) > 0 {
+			payload.UIElements = uiElems
+			if len(overlayMarks) == 0 && len(uiCache) > 0 {
+				s.lastMarks = uiCache
+			}
+		}
+	}
+
+	if includeClipboard {
+		if s.deps.Clipboard == nil {
+			return nil, nil, fmt.Errorf("clipboard reader is not configured in this server")
+		}
+		clipText, _, cerr := s.deps.Clipboard.Read(ctx)
+		if cerr != nil {
+			return nil, nil, fmt.Errorf("read clipboard: %w", cerr)
+		}
+		trunc := truncateClipboard(clipText, 8192)
+		payload.Clipboard = &trunc
+	}
+
 	var imgContent *mcp.ImageContent
 	if includeImg {
-		meta, ic, err := s.prepareScreenshot(frame, mon, useGrid, cropX, cropY, cropW, cropH, "state")
+		meta, ic, err := s.prepareScreenshotWithMarks(frame, mon, useGrid, cropX, cropY, cropW, cropH, overlayMarks, "state")
 		if err != nil {
 			return nil, nil, err
 		}
@@ -791,7 +875,7 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 		return buildToolResult(payload, nil, true), nil, nil
 	}
 
-	rawAct := action.Action{
+	act, err := s.buildNormalizedAction(action.Action{
 		Type:       action.ActionType(in.Type),
 		X:          in.X,
 		Y:          in.Y,
@@ -813,12 +897,7 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 		Button:     in.Button,
 		TimeoutMs:  in.TimeoutMs,
 		Reason:     in.Reason,
-	}
-	if rawAct.Type == action.ActDone || rawAct.Type == action.ActFail {
-		return nil, nil, fmt.Errorf("action type %q is not executable via desktop_action", rawAct.Type)
-	}
-
-	act, err := action.NormalizeAndValidate(rawAct, s.cfg.CoordScale, encW, encH)
+	}, in.MarkID, encW, encH)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1091,9 +1170,20 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 					s.lastUnchangedSig = sig
 					s.sameUnchangedCount = 1
 				}
-				if s.consecutiveUnchanged >= 2 {
+				// Safe miss recovery: when a click produced no visible UI change, scan nearby
+				// clickable controls around the click point so the model can click mark_id directly without zooming.
+				if !waitRes.WindowChanged && postFrame != nil && execAct.X != nil && execAct.Y != nil &&
+					(execAct.Type == action.ActClick || execAct.Type == action.ActDoubleClick || execAct.Type == action.ActRightClick) {
+					px, py := action.NormToScreen(*execAct.X, *execAct.Y, mon.X, mon.Y, mon.Width, mon.Height)
+					nearby := s.detectNearbyTargets(actCtx, postFrame, px-mon.X, py-mon.Y, mon, postWin, encW, encH)
+					if len(nearby) > 0 {
+						payload.NearbyTargets = nearby
+						payload.Hint = "Click produced no visible UI change. Check nearby_targets around the clicked point and retry directly using mark_id (no zoom needed)."
+					}
+				}
+				if payload.Hint == "" && s.consecutiveUnchanged >= 2 {
 					payload.Hint = fmt.Sprintf(
-						"Last %d actions produced no visible UI change. Inspect the screenshot carefully, adjust coordinates (you can call desktop_state with grid=true or zoom_x/zoom_y), or try another strategy.",
+						"Last %d actions produced no visible UI change. Inspect the screenshot carefully, adjust coordinates (you can call desktop_state with zoom_x/zoom_y for auto Set-of-Mark badges), or try another strategy.",
 						s.consecutiveUnchanged,
 					)
 				}
@@ -1168,7 +1258,7 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 		if st.DelayMs != nil && (*st.DelayMs < 0 || *st.DelayMs > 5000) {
 			return nil, nil, fmt.Errorf("step %d delay_ms must be in [0, 5000], got %d", i, *st.DelayMs)
 		}
-		rawAct := action.Action{
+		act, err := s.buildNormalizedAction(action.Action{
 			Type:       action.ActionType(st.Type),
 			X:          st.X,
 			Y:          st.Y,
@@ -1190,11 +1280,7 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 			Button:     st.Button,
 			TimeoutMs:  st.TimeoutMs,
 			Reason:     st.Reason,
-		}
-		if rawAct.Type == action.ActDone || rawAct.Type == action.ActFail {
-			return nil, nil, fmt.Errorf("step %d action type %q is not executable via desktop_sequence", i, rawAct.Type)
-		}
-		act, err := action.NormalizeAndValidate(rawAct, s.cfg.CoordScale, encW, encH)
+		}, st.MarkID, encW, encH)
 		if err != nil {
 			return nil, nil, fmt.Errorf("step %d invalid: %w", i, err)
 		}
@@ -1612,11 +1698,101 @@ func (s *Server) formatWindowBounds(wb *x11.WindowBounds, mon x11.Monitor, encW,
 	}
 }
 
+func (s *Server) buildNormalizedAction(rawAct action.Action, markID *int, encW, encH int) (action.Action, error) {
+	actType := action.ActionType(strings.ToLower(strings.TrimSpace(string(rawAct.Type))))
+	rawAct.Type = actType
+	if actType == action.ActDone || actType == action.ActFail {
+		return action.Action{}, fmt.Errorf("action type %q is not executable via MCP", actType)
+	}
+
+	// Resolve Set-of-Mark ID to exact normalized coordinates when mark_id is supplied.
+	if markID != nil {
+		if actType != action.ActClick && actType != action.ActDoubleClick && actType != action.ActRightClick {
+			return action.Action{}, fmt.Errorf("mark_id is only supported for click, double_click, or right_click (got %q)", actType)
+		}
+		cm, ok := s.lastMarks[*markID]
+		if !ok {
+			return action.Action{}, fmt.Errorf("mark_id %d not found in latest marks (call desktop_state with zoom_x/zoom_y or include_marks=true first)", *markID)
+		}
+		nx, ny := cm.nx, cm.ny
+		rawAct.X = &nx
+		rawAct.Y = &ny
+		return action.NormalizeAndValidate(rawAct, action.ScaleNormalized1, encW, encH)
+	}
+
+	// Forgiving alias: if the model calls click/double_click/right_click with text and no x/y,
+	// treat it as click_text instead of failing a turn on schema mismatch.
+	if (actType == action.ActClick || actType == action.ActDoubleClick || actType == action.ActRightClick) &&
+		rawAct.X == nil && rawAct.Y == nil && rawAct.Text != nil && strings.TrimSpace(*rawAct.Text) != "" {
+		rawAct.Type = action.ActClickText
+		if rawAct.Button == "" {
+			switch actType {
+			case action.ActDoubleClick:
+				rawAct.Button = "double"
+			case action.ActRightClick:
+				rawAct.Button = "right"
+			default:
+				rawAct.Button = "left"
+			}
+		}
+	}
+
+	return action.NormalizeAndValidate(rawAct, s.cfg.CoordScale, encW, encH)
+}
+
+func (s *Server) computeCropPixelRect(frame *image.RGBA, encW, encH int, cropX, cropY, cropW, cropH *float64) (image.Rectangle, error) {
+	if cropX == nil || cropY == nil || cropW == nil || cropH == nil {
+		return image.Rectangle{}, fmt.Errorf("crop requires all four fields: crop_x, crop_y, crop_w, crop_h")
+	}
+	if *cropW <= 0 || *cropH <= 0 {
+		return image.Rectangle{}, fmt.Errorf("crop_w and crop_h must be positive")
+	}
+	nx0, ny0, err := s.toNormalized(*cropX, *cropY, encW, encH)
+	if err != nil {
+		return image.Rectangle{}, err
+	}
+	nx1, ny1, err := s.toNormalized(*cropX+*cropW, *cropY+*cropH, encW, encH)
+	if err != nil {
+		return image.Rectangle{}, err
+	}
+	nx0 = max(0.0, min(1.0, nx0))
+	ny0 = max(0.0, min(1.0, ny0))
+	nx1 = max(0.0, min(1.0, nx1))
+	ny1 = max(0.0, min(1.0, ny1))
+	if nx1 <= nx0 || ny1 <= ny0 {
+		return image.Rectangle{}, fmt.Errorf("invalid crop bounds after clamping")
+	}
+	b := frame.Bounds()
+	w, h := b.Dx(), b.Dy()
+	px0 := int(math.Floor(nx0 * float64(w)))
+	py0 := int(math.Floor(ny0 * float64(h)))
+	px1 := int(math.Ceil(nx1 * float64(w)))
+	py1 := int(math.Ceil(ny1 * float64(h)))
+	if px1 <= px0 {
+		px1 = min(w, px0+1)
+	}
+	if py1 <= py0 {
+		py1 = min(h, py0+1)
+	}
+	return image.Rect(b.Min.X+px0, b.Min.Y+py0, b.Min.X+px1, b.Min.Y+py1), nil
+}
+
 func (s *Server) prepareScreenshot(
 	frame *image.RGBA,
 	mon x11.Monitor,
 	useGrid bool,
 	cropX, cropY, cropW, cropH *float64,
+	tag string,
+) (*screenshotMeta, *mcp.ImageContent, error) {
+	return s.prepareScreenshotWithMarks(frame, mon, useGrid, cropX, cropY, cropW, cropH, nil, tag)
+}
+
+func (s *Server) prepareScreenshotWithMarks(
+	frame *image.RGBA,
+	mon x11.Monitor,
+	useGrid bool,
+	cropX, cropY, cropW, cropH *float64,
+	marks []x11.OverlayMark,
 	tag string,
 ) (*screenshotMeta, *mcp.ImageContent, error) {
 	encW, encH := x11.ScaledSize(mon.Width, mon.Height, s.cfg.MaxImageDim)
@@ -1682,6 +1858,10 @@ func (s *Server) prepareScreenshot(
 	}
 	if useGrid {
 		scaled = x11.DrawCoordGrid(scaled, xMin, yMin, xMax, yMax, 10)
+	}
+	if len(marks) > 0 {
+		scaledMarks := scaleOverlayMarks(marks, workFrame.Bounds().Dx(), workFrame.Bounds().Dy(), scaled.Bounds().Dx(), scaled.Bounds().Dy())
+		scaled = x11.DrawMarks(scaled, scaledMarks)
 	}
 
 	encoded, outW, outH, err := x11.EncodeImage(scaled, s.cfg.ImageFormat, 0, s.cfg.JPEGQuality)
