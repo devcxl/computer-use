@@ -19,6 +19,8 @@ func TestNormalizeCombo(t *testing.T) {
 		{"ctrl+ctrl+a", "ctrl+a", false},
 		{"ctrl++", "ctrl+equal", false},
 		{"+", "equal", false},
+		{" ", "space", false},
+		{"ctrl+ ", "ctrl+space", false},
 		{"super", "super", false},
 		{"", "", true},
 		{"ctrl+a+b", "", true},

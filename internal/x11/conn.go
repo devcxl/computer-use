@@ -220,6 +220,9 @@ func (c *Conn) RefreshKeymap() error {
 		if ks == 0xffe1 && shiftKC == 0 { // XK_Shift_L
 			shiftKC = kc
 		}
+		if ks == 0xffe2 && shiftKC == 0 { // XK_Shift_R fallback
+			shiftKC = kc
+		}
 		if _, exists := km[ks]; !exists {
 			km[ks] = KeyMapping{Keycode: kc, NeedShift: false}
 		}

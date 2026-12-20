@@ -149,6 +149,9 @@ func KeysymForCanonical(name string) (uint32, bool) {
 
 // NormalizeKey normalizes a single key token into its canonical lowercase form.
 func NormalizeKey(raw string) (string, error) {
+	if raw == " " {
+		return "space", nil
+	}
 	tok := strings.ToLower(strings.TrimSpace(raw))
 	if tok == "" {
 		return "", fmt.Errorf("empty key token")
@@ -164,9 +167,16 @@ func NormalizeKey(raw string) (string, error) {
 
 // SplitCombo parses and normalizes a key combination (e.g. "Shift+Ctrl+V" -> mods=["ctrl","shift"], main="v").
 func SplitCombo(raw string) (mods []string, mainKey string, err error) {
+	if raw == " " {
+		return nil, "space", nil
+	}
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return nil, "", fmt.Errorf("empty key combo")
+	}
+	// Preserve trailing bare space key in combos like "ctrl+ ".
+	if strings.HasSuffix(raw, "+ ") && !strings.HasSuffix(raw, "++ ") {
+		s = strings.TrimSpace(strings.TrimSuffix(raw, "+ ")) + "+space"
 	}
 
 	var parts []string

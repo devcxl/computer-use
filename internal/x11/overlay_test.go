@@ -78,3 +78,18 @@ func TestZoomToMinMaxDim(t *testing.T) {
 		t.Fatalf("expected 600x300, got %v", zoomed2.Bounds())
 	}
 }
+
+func TestEncodeImageFormats(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 200, 100))
+	jb, w, h, err := EncodeImage(img, "jpeg", 100, 80)
+	if err != nil || w != 100 || h != 50 || len(jb) < 50 {
+		t.Fatalf("EncodeImage jpeg unexpected: w=%d h=%d len=%d err=%v", w, h, len(jb), err)
+	}
+	pb, w, h, err := EncodeImage(img, "png", 0, 0)
+	if err != nil || w != 200 || h != 100 || len(pb) < 50 {
+		t.Fatalf("EncodeImage png unexpected: w=%d h=%d len=%d err=%v", w, h, len(pb), err)
+	}
+	if _, _, _, err := EncodeImage(img, "webp", 0, 0); err == nil {
+		t.Fatalf("expected error for unsupported format webp")
+	}
+}
