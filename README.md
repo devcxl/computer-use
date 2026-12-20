@@ -1,6 +1,6 @@
 # computer-use
 
-轻量级 Linux X11 桌面自动化工具（纯 Go、零 CGO 单二进制），面向 Manjaro + Xfce + X11 与云端 OpenAI 兼容 VLM。
+轻量级 Linux X11 桌面自动化工具（Go 单二进制，内置 ONNX Runtime PP-OCRv4 中文语义定位），面向 Manjaro + Xfce + X11 与外部 MCP Agent / 云端 OpenAI 兼容 VLM。
 
 ## 文档导航
 
@@ -23,13 +23,13 @@ pnpm run dev
 
 ```bash
 # 系统依赖（Manjaro / Arch）
-sudo pacman -S xsel xorg-xrandr
+sudo pacman -S xsel xorg-xrandr onnxruntime
 
 # 运行离线单元测试（含竞态检测）
 go test -race ./...
 
-# 编译零 CGO 单二进制
-CGO_ENABLED=0 go build -o bin/computer-use ./cmd/computer-use
+# 编译单二进制（默认启用内嵌 ONNX OCR；若不需要内嵌 OCR 可用 CGO_ENABLED=0）
+go build -o bin/computer-use ./cmd/computer-use
 ```
 
 ## 快速上手
@@ -38,13 +38,17 @@ CGO_ENABLED=0 go build -o bin/computer-use ./cmd/computer-use
 # 1. M0 环境探针（只读验证截屏、活动窗口与 xsel 剪贴板）
 ./bin/computer-use probe -out probe.jpg
 
-# 2. M1 端到端冒烟（隔离终端 + 中英文粘贴 + 双阶段帧差校验 + 日志落盘）
+# 2. 一次性下载内嵌 PP-OCRv4 中文模型（~15 MB 到 ~/.cache/computer-use/ocr/）
+./bin/computer-use ocr-init
+./bin/computer-use ocr-probe probe.jpg   # 可选：本地验证识别速度与准确率
+
+# 3. M1 端到端冒烟（隔离终端 + 中英文粘贴 + 双阶段帧差校验 + 日志落盘）
 ./bin/computer-use smoke -keep-terminal
 
-# 3. MCP 模式（供外部 Agent 如 Claude Code / Cursor / Antigravity 调用）
-./bin/computer-use mcp -coord-scale grid_1000 -max-dim 1024
+# 4. MCP 模式（自动加载内嵌 OCR，供 Claude Code / Cursor / OpenCode / Antigravity 调用）
+./bin/computer-use mcp -coord-scale grid_1000 -max-dim 896
 
-# 4. 独立运行云端 VLM 循环
+# 5. 独立运行云端 VLM 循环
 export CU_BASE_URL="https://dashscope.aliyuncs.com/compatible-mode/v1"
 export CU_API_KEY="sk-..."
 export CU_MODEL="qwen-vl-max"

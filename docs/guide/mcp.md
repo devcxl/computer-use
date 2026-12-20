@@ -18,7 +18,10 @@
 | `-image-mode` | `inline` | `inline`（MCP `ImageContent` 直接返图）或 `file`（落盘 `0600` 文件返回路径，适配不支持图像结果的客户端） |
 | `-grid` | `false` | 默认在返回给模型的截图副本上叠加自适应坐标刻度网格（不影响真实桌面与帧差校验；推荐按需在单次调用传 `grid: true`） |
 | `-preserve-clipboard` | `false` | 设为 `true` 时在 `type` 输入前后备份并恢复原剪贴板（默认关闭以省去 2 次 `xsel` fork 及 settle 等待，单次省约 250ms） |
-| `-ocr-url` / `CU_OCR_URL` | 空（关闭） | 本地 RapidOCR 侧车地址（如 `http://127.0.0.1:18640`），启用 `click_text`、`wait_for_text` 与 `desktop_state(include_ocr=true)` |
+| `-ocr-model-dir` / `CU_OCR_MODEL_DIR` | `~/.cache/computer-use/ocr` | 内嵌 PP-OCRv4 ONNX 模型目录；执行一次 `computer-use ocr-init` 后，启动 `mcp` **自动启用**，无需额外参数或侧车进程 |
+| `-ocr-cuda` | `true` | 内嵌 OCR 优先尝试 CUDA 加速，若本机无可用 CUDA 自动静默回退 CPU |
+| `-no-ocr` | `false` | 显式关闭 OCR（即使本地已下载模型） |
+| `-ocr-url` / `CU_OCR_URL` | 空（可选） | 兼容选项：显式覆盖为外部 HTTP OCR 服务地址 |
 | `-ocr-min-score` | `0.65` | OCR 识别框最低置信度阈值 |
 | `-hotkey` | `super+f12` | 全局急停热键（穿透 X11 菜单/全屏 Grab） |
 | `-auto-deny-high` | `false` | 设为 `true` 时彻底禁止危险区动作，即使传 `confirm_danger_zone: true` 也不放行 |
@@ -54,6 +57,15 @@ claude mcp add computer-use \
   -- /home/devcxl/Projects/computer-use/bin/computer-use mcp -coord-scale grid_1000 -max-dim 896
 ```
 
+### 一步启用内嵌中文 OCR（强烈推荐）
+
+只需运行一次模型初始化（约 15 MB，从 ModelScope / HuggingFace 自动拉取 PP-OCRv4 权重），之后启动 `computer-use mcp` 会**零配置自动加载内嵌 OCR**（无需 Python 或额外常驻进程）：
+
+```bash
+./bin/computer-use ocr-init
+./bin/computer-use ocr-probe probe.jpg   # 可选：实测识别结果与耗时
+```
+
 ### 面向高速/通用多模态模型（如 DeepSeek V4.1 Flash）的调优建议
 
 如果你发现模型点击小按钮容易偏移，推荐按以下顺序微调，无需改动任何代码：
@@ -73,7 +85,7 @@ claude mcp add computer-use \
 
 ### `desktop_state`（只读）
 获取当前主屏状态，不改变桌面：
-- 入参：`include_screenshot`（默认 `true`）、`include_ocr`（默认 `false`，配合 `-ocr-url` 返回窗口内所有文字及坐标）、`ocr_scope`（`window` / `screen`）、`grid`（可选覆盖 `-grid`）、**`zoom_x / zoom_y / zoom_radius`**（推荐居中放大，避免手动算错裁剪框）或 `crop_x / crop_y / crop_w / crop_h`。
+- 入参：`include_screenshot`（默认 `true`）、`include_ocr`（默认 `false`，内嵌 OCR 就绪后返回窗口内所有文字及坐标）、`ocr_scope`（`window` / `screen`）、`grid`（可选覆盖 `-grid`）、**`zoom_x / zoom_y / zoom_radius`**（推荐居中放大，避免手动算错裁剪框）或 `crop_x / crop_y / crop_w / crop_h`。
 - 返回：`halted` 状态、`coord_scale`、主屏与缩放图尺寸、`view_bounds`、光标坐标、活动窗口（ID / 标题 / `WM_CLASS` + **`active_window_bounds`** 窗口几何）、可选 `ocr` 文字清单，以及 `ImageContent`（或 `file` 模式下的 `file_path`）。
 
 ### `desktop_sequence`（推荐：批量原子动作）
@@ -85,7 +97,7 @@ claude mcp add computer-use \
 串行执行单个原子操作，自动经过安全门控、XTEST/剪贴板注入与自适应双阶段帧差校验：
 - 入参：`type`（`click` / `double_click` / `right_click` / `drag` / `scroll` / `key` / `type` / `wait` / `activate` / **`click_text`** / **`wait_for_text`**）、坐标/语义与动作参数、`include_screenshot`（默认 `true`）、`grid`、`confirm_danger_zone`。
 - `activate` 动作：通过 `app`（匹配 `WM_CLASS` / 实例 / 标题子串，取最匹配且未最小化的窗口）或 `window_id`（来自 `desktop_windows`）直接聚焦并恢复已有窗口，例如 `{"type":"activate","app":"wechat"}`；可放在 `desktop_sequence` 首步，一步完成「唤出应用 → 点击 → 输入 → 发送」。
-- `click_text` / `wait_for_text`（需配置 `-ocr-url`）：详见[语义定位与 RapidOCR 侧车](./semantic-locate)。
+- `click_text` / `wait_for_text`（运行一次 `computer-use ocr-init` 即自动启用）：详见[内嵌 OCR 语义定位方案](./semantic-locate)。
 - 返回：`status`（`ok` / `blocked` / `needs_confirmation` / `loop_guard` / `not_found` / `ambiguous` / `halted`）、双阶段校验结果（`changed` / `unchanged` / `still_changing` / `waited` / `matched` / `timeout`）、可选 `ocr` 定位信息、最新窗口几何与动作后截图。
 
 ## 4. MCP 模式安全与急停熔断

@@ -1,6 +1,6 @@
-# 语义定位与加速方案（v2 · RapidOCR 侧车 + 语义序列）
+# 语义定位与加速方案（v2 · 内嵌 ONNX PP-OCRv4 + 语义序列）
 
-基于真实任务耗时拆解，制定通过**本地轻量 OCR 侧车（RapidOCR / ONNX Runtime）** 将文字定位与页面状态断言下沉到 `computer-use` 服务端的方案，核心目标是把多轮主模型往返合并进单次 `desktop_sequence` 调用。
+基于真实任务耗时拆解，制定在 `computer-use` Go 进程内**直接内嵌 ONNX Runtime + PP-OCRv4 中文模型**的方案（零 Python、零侧车进程），将文字定位与页面状态断言下沉到服务端，把多轮主模型往返合并进单次 `desktop_sequence` 调用。
 
 > 实测数据来源：通过 `computer-use` MCP 完成「B 站创作中心创建并发布图文」任务，44 次工具调用，总耗时约 586 s。
 
@@ -24,15 +24,15 @@
 1. **场景边界先行**：纯浏览器 Web 任务（如网页表单/后台）优先由外部 Agent 调用浏览器 DOM/CDP MCP 完成；`computer-use` + 本地 OCR 聚焦**原生桌面应用（微信、WPS、IDE、系统弹窗、文件选择框）**与跨应用操作。
 2. **绝不增加“先查坐标再点击”的独立工具**：不暴露 `desktop_locate` / `desktop_ocr` 这类会导致额外回合的工具；而是把 `click_text` / `wait_for_text` 直接内置到 **`desktop_sequence` / `desktop_action`**，并在 `desktop_state` 提供 `include_ocr: true` 开关。
 3. **两级路由，不绑定实验性云端小众 API**：
-   - **一级（文字控件与状态断言）**：本地常驻 **RapidOCR（ONNX Runtime，跑飞桨 PP-OCRv4/v5 模型权重）** 侧车——离线、体积小、零 API 成本、无地区封锁；
+   - **一级（文字控件与状态断言）**：进程内直接内嵌 **ONNX Runtime + 飞桨 PP-OCRv4 ONNX 模型**（~15 MB 权重，通过 `computer-use ocr-init` 一键下载，启动 `mcp` 零配置自动加载）——离线、零 Python/OpenCV 依赖、零 API 成本、优先 CUDA 自动回退 CPU；
    - **二级（纯图标、空白区、异常恢复）**：直接回退现有 `desktop_state(zoom_x, zoom_y, grid=true)` + 主 VLM（后续若实测确有高频纯图标需求，再按标准 OpenAI 兼容接口接入本地 RTX 3060 或云端轻量 Grounding 模型，不将实验性且存在 HTTP 451 风险的 Jev 1.14 放进主路径）。
 
 ## 2. 候选定位方案对比
 
 | 方案 | 典型耗时 | 特点与优势 | 局限与取舍 |
 |---|---:|---|---|
-| **RapidOCR 侧车（ONNX Runtime + PP-OCRv4/v5）**（**首选**） | GPU ~30–60 ms；CPU ~100–200 ms（窗口裁剪后更快） | 一次扫描返回窗口内全部文字；仅几十 MB 依赖，零 API 费用，完全离线 | 仅适用于带文字/占位符的控件；需独立常驻侧车进程以保持 Go 主二进制零 CGO |
-| **完整 PaddleOCR（PaddlePaddle 框架）** | 完整 det+rec 约 0.2–0.6 s | 官方原生生态 | 框架体积极大（数 GB）、冷启动慢，不如 RapidOCR 轻量 |
+| **进程内嵌 ONNX Runtime + PP-OCRv4**（**已落地首选**） | GPU ~30–60 ms；CPU 实测 1280×720 约 160–190 ms（缓存命中 <1 ms） | 零 Python、零独立侧车进程、`mcp` 零配置自动启用；纯 Go 前后处理 + 极薄 CGo 桥接系统 `libonnxruntime.so` | 仅适用于带文字/占位符的控件；编译依赖系统 `onnxruntime`（仍保留 `CGO_ENABLED=0` 无 OCR 编译开关） |
+| **独立 Python RapidOCR 侧车** | 与内嵌接近（多一次本地 HTTP 编解码） | 无需 CGO | 用户需额外维护 Python venv 与常驻侧车进程，心智负担高（代码仍保留 `-ocr-url` 兼容接口） |
 | **主 VLM + `zoom` + `grid`（兜底）** | 每轮 10–14 s | 处理图标、复杂语义、内容创作、异常恢复 | 回合贵，应仅在非文字或低置信度时介入 |
 | **Jev 1.14（备选观察，暂不接入）** | 百毫秒级云端 API | 适合非文字图标/语义描述 | 图片/box 为实验功能、无“未找到”语义（需配 `noul`）、部分地区 HTTP 451、存在桌面隐私上传风险 |
 
@@ -53,7 +53,7 @@ flowchart TD
     A["主模型发起 desktop_sequence / desktop_action<br/>click_text / wait_for_text"] --> B["截取目标区域<br/>默认 ActiveWindow.Bounds / 可选全屏"]
     B --> C{"与上次 OCR 帧对比<br/>DiffRatio < 0.1%?"}
     C -- "是（窗口未变）" --> E["复用内存 OCR 缓存"]
-    C -- "否（画面已变）" --> D["调用本地 RapidOCR 侧车<br/>HTTP / Unix Socket"]
+    C -- "否（画面已变）" --> D["进程内 ONNX Runtime 推理<br/>PP-OCRv4 Det + Rec（CUDA/CPU）"]
     D --> E
     E --> F["文本归一化 + 匹配评分<br/>exact > contains + region/occurrence 消歧"]
     F --> G{"置信度达标且无歧义?"}
@@ -95,50 +95,47 @@ flowchart TD
 | `click_text` | `text`（必填）、`match_mode`（`exact`/`contains`，默认 `contains`）、`scope`（`window`/`screen`，默认 `window`）、`region`、`occurrence`、`offset_x`、`offset_y`、`button`（`left`/`double`/`right`） | `{"type":"click_text","text":"发布","region":"bottom","occurrence":-1}` | OCR 定位、经过 `SafetyGate` 校验并点击 |
 | `wait_for_text` | `text`（必填）、`match_mode`、`scope`、`region`、`timeout_ms`（默认 `5000`，上限 `30000`） | `{"type":"wait_for_text","text":"发布成功","timeout_ms":10000}` | 帧差驱动轮询直到文字出现，超时中止序列并返回截图 |
 
-### 5.2 侧车 HTTP 协议（极简解耦，零 Go 侧重依赖）
+### 5.2 极简启用方式（一步到位）
 
-Go 主程序保持 **纯 Go、零 CGO 单二进制**；OCR 通过可选本地侧车提供（默认关闭，未配置或侧车不可达时清晰报错/回退）：
+```bash
+# 1. 首次下载模型（约 15 MB 到 ~/.cache/computer-use/ocr/，自动走 ModelScope / HuggingFace 镜像）
+./bin/computer-use ocr-init
 
-- **请求**：`POST /ocr`（支持 `image/jpeg` 或 `image/png` 原始 body，或 `multipart/form-data`）
-- **响应**：
-```json
-{
-  "elapsed_ms": 42,
-  "items": [
-    {
-      "text": "立即发布",
-      "score": 0.985,
-      "box": { "x": 1180, "y": 910, "width": 84, "height": 32 }
-    }
-  ]
-}
+# 2. 可选：本地图片验证推理后端、延迟与中英文准确率
+./bin/computer-use ocr-probe probe.jpg
+
+# 3. 正常启动 MCP（无需加任何 OCR 参数，自动检测并加载内嵌引擎）
+./bin/computer-use mcp
 ```
-- **健康检查**：`GET /health`
 
 ### 5.3 CLI 配置项
 
 | Flag / 环境变量 | 默认值 | 说明 |
 |---|---|---|
-| `-ocr-url` / `CU_OCR_URL` | 空（关闭） | 本地 RapidOCR 侧车地址，如 `http://127.0.0.1:18640` |
+| `-ocr-model-dir` / `CU_OCR_MODEL_DIR` | `~/.cache/computer-use/ocr` | 内嵌 PP-OCRv4 模型目录（含 `det.onnx`、`rec.onnx`、`dict.txt`） |
+| `-ocr-cuda` | `true` | 优先尝试 CUDA 加速，失败时静默回退 CPU |
+| `-no-ocr` | `false` | 显式关闭 OCR |
+| `-ocr-url` / `CU_OCR_URL` | 空（可选） | 可选兼容参数：覆盖为外部 HTTP OCR 端点 |
 | `-ocr-min-score` | `0.65` | 过滤低置信度 OCR 识别框的最低阈值 |
 
-## 6. 落地里程碑
+## 6. 落地状态
 
-1. **阶段 1：RapidOCR 本地侧车与 PoC**
-   - 在 `tools/ocr-sidecar/` 下提供极简 Python 脚本（基于 `rapidocr-onnxruntime` + 标准库 `http.server` 或 FastAPI，支持 CPU / CUDA EP 自动选择，启动即预热模型）；
-   - 用本机真实截图（微信、B 站创作中心、Xfce 设置）测试延迟与准确率。
-2. **阶段 2：Go 侧 OCR 客户端、缓存与匹配引擎（离线可测）**
-   - 新增 `internal/ocr/`：HTTP 客户端、`DiffRatio` 感知缓存、文本规范化（全半角/空白/大小写）、精确/子串评分、字符比例插值、`region`/`occurrence`/`offset` 消歧与全面单元测试。
-3. **阶段 3：MCP 语义动作与 `desktop_sequence` 集成**
-   - 在 `internal/mcpserver/` 接入 `click_text`、`wait_for_text` 与 `desktop_state(include_ocr)`；
-   - 坐标映射后强制经过 `SafetyGate`（危险区确认/黑名单/急停熔断完全复用）；
+1. **已完成：内嵌 ONNX Runtime + PP-OCRv4 引擎（`internal/ocr/`）**
+   - 极薄 CGo 桥接系统 `libonnxruntime.so`（带 `CGO_ENABLED=0` 安全降级 stub），共享进程级 `OrtEnv`，优先 CUDA 并静默回退 CPU；
+   - 纯 Go 实现 DBNet 检测前后处理（32 对齐双线性缩放、4 连通 BFS、`area*unclipRatio/perimeter` 框扩张）与 Rec 批量按宽排序推理、CTC 贪心解码；
+   - 内置 `DiffRatio` 感知缓存、`computer-use ocr-init` 多镜像模型下载与 `computer-use ocr-probe` 实测工具。
+2. **已完成：语义匹配与消歧引擎（`internal/ocr/match.go`）**
+   - 文本规范化（全半角/空白/大小写）、精确/子串评分、字符比例插值、`region`/`occurrence`/`offset` 消歧与单元测试。
+3. **已完成：MCP 语义动作与 `desktop_sequence` 集成（`internal/mcpserver/`）**
+   - 接入 `click_text`、`wait_for_text` 与 `desktop_state(include_ocr)`；
+   - 所有解析坐标强制经过 `SafetyGate`（危险区确认/黑名单/急停熔断完全复用）；
    - 补齐 `InMemoryTransports` 端到端 `-race` 单测。
-4. **阶段 4：实机复测与文档更新**
+4. **后续按需：实机复测与纯图标兜底评估**
    - 复测微信与 B 站任务，记录优化前后回合数与总耗时；
    - 仅当实测显示“无文字纯图标”仍是主要瓶颈时，再评估按标准 OpenAI 兼容接口引入独立视觉 Grounding 兜底。
 
 ## 7. 已知边界
 
 - **无文字目标**：纯图标（放大镜、齿轮、加号）与无占位符空白输入框仍需依赖主 VLM + `zoom`/`grid` 或相对 `offset_x/offset_y` 定位；
-- **侧车生命周期**：主二进制默认不强依赖 Python；未配置 `-ocr-url` 时所有既有功能完全不受影响，调用语义动作时返回清晰提示引导回退坐标点击；
+- **零侵入降级**：未执行 `ocr-init`（或以 `CGO_ENABLED=0` 编译）时所有既有功能完全不受影响，调用语义动作时返回清晰提示引导回退坐标点击；
 - **安全不降级**：OCR 解析出的所有目标坐标一律换算回归一化坐标并经过现有 `SafetyGate` 检查，绝不绕过危险区域与急停熔断。
