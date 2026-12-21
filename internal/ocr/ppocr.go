@@ -22,8 +22,8 @@ type PPOCRConfig struct {
 	RecPath         string        // Optional explicit path to rec.onnx
 	DictPath        string        // Optional explicit path to dict.txt
 	UseCUDA         bool          // Attempt CUDA execution provider first (falls back to CPU cleanly)
-	MinScore        float64       // Minimum recognition confidence [0..1] (default: 0.65)
-	DetLimitSide    int           // Max side length for detection resize (default: 960)
+	MinScore        float64       // Minimum recognition confidence [0..1] (default: 0.60)
+	DetLimitSide    int           // Max side length for detection resize (default: 1280)
 	DetThresh       float32       // Pixel probability threshold for DBNet binarization (default: 0.3)
 	DetBoxThresh    float32       // Mean box probability threshold (default: 0.5)
 	UnclipRatio     float64       // DBNet unclip expansion ratio (default: 1.6)
@@ -39,7 +39,7 @@ func DefaultPPOCRConfig() PPOCRConfig {
 	return PPOCRConfig{
 		ModelDir:        DefaultModelDir(),
 		UseCUDA:         true,
-		MinScore:        0.65,
+		MinScore:        0.60,
 		DetLimitSide:    1280,
 		DetThresh:       0.3,
 		DetBoxThresh:    0.5,

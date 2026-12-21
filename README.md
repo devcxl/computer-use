@@ -61,8 +61,8 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/computer-use ./cmd/comp
 # 3. 端到端冒烟：隔离终端 + 中英文粘贴 + 帧差校验 + 日志落盘
 ./bin/computer-use smoke -keep-terminal
 
-# 4. 启动 MCP Server（模型初始化后自动启用内嵌 OCR / 图标检测）
-./bin/computer-use mcp -coord-scale grid_1000 -max-dim 896 -log-dir /tmp/cu-mcp-logs
+# 4. 启动 MCP Server（零参数即使用推荐默认配置，并自动启用内嵌 OCR / 图标检测 / AT-SPI2）
+./bin/computer-use mcp -log-dir /tmp/cu-mcp-logs
 
 # 5. 独立运行云端 VLM 循环
 export CU_BASE_URL="https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -81,7 +81,7 @@ export CU_COORD_SCALE="grid_1000"
   "mcpServers": {
     "computer-use": {
       "command": "/home/devcxl/Projects/computer-use/bin/computer-use",
-      "args": ["mcp", "-coord-scale", "grid_1000", "-max-dim", "896"],
+      "args": ["mcp"],
       "env": { "DISPLAY": ":0" }
     }
   }
@@ -92,7 +92,7 @@ Claude Code CLI：
 
 ```bash
 claude mcp add computer-use -e DISPLAY=:0 -- \
-  /home/devcxl/Projects/computer-use/bin/computer-use mcp -coord-scale grid_1000 -max-dim 896
+  /home/devcxl/Projects/computer-use/bin/computer-use mcp
 ```
 
 ### 暴露的工具

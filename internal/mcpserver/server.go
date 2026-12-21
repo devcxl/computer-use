@@ -32,30 +32,30 @@ const (
 
 // Config configures the MCP desktop automation server.
 type Config struct {
-	CoordScale    action.CoordScale // Default: grid_1000
-	MaxImageDim   int               // Default: 1024
-	ImageFormat   string            // Default: jpeg
-	JPEGQuality   int               // Default: 80
-	ImageMode     string            // inline (default) | file
+	CoordScale     action.CoordScale // Default: grid_1000
+	MaxImageDim    int               // Default: 1024
+	ImageFormat    string            // Default: jpeg
+	JPEGQuality    int               // Default: 75
+	ImageMode      string            // inline (default) | file
 	GridOverlay    bool              // Default: false (can also be toggled per-call)
 	AutoMarks      bool              // Default: false (if true, full-screen desktop_state also draws Set-of-Mark badges)
-	TakeoverThresh int               // Pixels of unexpected pointer movement triggering user_takeover (default 40, <0 disables)
+	TakeoverThresh int               // Pixels of unexpected pointer movement triggering user_takeover (default 60, <0 disables)
 	AutoDenyHigh   bool              // If true, never allow confirm_danger_zone override
 	ActionTimeout  time.Duration     // Default: 20s per tool call
 	LogDir         string            // Optional directory for session.jsonl & file-mode frames
 }
 
-// DefaultConfig returns balanced defaults tuned for external LLM agents.
+// DefaultConfig returns balanced production defaults tuned for 1080p/2K desktops and external VLM agents.
 func DefaultConfig() Config {
 	return Config{
 		CoordScale:     action.ScaleGrid1000,
-		MaxImageDim:    896,
+		MaxImageDim:    1024,
 		ImageFormat:    "jpeg",
-		JPEGQuality:    68,
+		JPEGQuality:    75,
 		ImageMode:      ImageModeInline,
 		GridOverlay:    false,
 		AutoMarks:      false,
-		TakeoverThresh: 40,
+		TakeoverThresh: 60,
 		ActionTimeout:  20 * time.Second,
 	}
 }
@@ -2117,8 +2117,8 @@ func (s *Server) prepareScreenshotWithMarks(
 
 	var scaled *image.RGBA
 	if cropped {
-		// Zoom small crops up (max 3x, capped at min(MaxImageDim, 768)) so tiny targets are legible.
-		zoomTarget := min(s.cfg.MaxImageDim, 768)
+		// Zoom small crops up (max 3x, capped at min(MaxImageDim, 896)) so tiny targets are legible.
+		zoomTarget := min(s.cfg.MaxImageDim, 896)
 		scaled = x11.ZoomToMinMaxDim(workFrame, zoomTarget, 3.0)
 	} else {
 		scaled = x11.ResizeMaxDim(workFrame, s.cfg.MaxImageDim)

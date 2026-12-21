@@ -12,20 +12,20 @@
 |---|---|---|
 | `-display` | `$DISPLAY` | X11 Display 地址（如 `:0`），同步透传给 `xsel` |
 | `-coord-scale` | `grid_1000` | 坐标体系：`grid_1000`（`0~1000`）、`pixel`（相对缩放后截图尺寸）、`normalized_1`（`0.0~1.0`） |
-| `-max-dim` | `896` | 返回截图的长边上限（控制外部 Agent 对话 Token 与兼容 API 尺寸限制） |
-| `-image-format` | `jpeg` | `jpeg`（推荐，单图约 25–60KB）或 `png` |
-| `-jpeg-quality` | `68` | JPEG 压缩质量（1–100） |
+| `-max-dim` | `1024` | 返回截图的长边上限（兼顾 2K 屏 12px 小字清晰度与外部 Agent 视觉 Token 开销） |
+| `-image-format` | `jpeg` | `jpeg`（推荐，单图约 40–80KB）或 `png` |
+| `-jpeg-quality` | `75` | JPEG 压缩质量（1–100） |
 | `-image-mode` | `inline` | `inline`（MCP `ImageContent` 直接返图）或 `file`（落盘 `0600` 文件返回路径，适配不支持图像结果的客户端） |
 | `-grid` | `false` | 默认在返回给模型的截图副本上叠加自适应坐标刻度网格（不影响真实桌面与帧差校验；推荐按需在单次调用传 `grid: true`） |
 | `-auto-marks` | `false` | 设为 `true` 时未裁剪全屏 `desktop_state` 也默认绘制 Set-of-Mark 编号（默认仅 `zoom_*/crop_*` 自动开启，全屏按需传 `include_marks: true`） |
-| `-takeover-thresh` | `40` | 序列执行/等待期间用户物理移动鼠标超过该像素阈值即柔和让权返回 `user_takeover`（设 `0` 关闭，不触发永久急停） |
+| `-takeover-thresh` | `60` | 序列执行/等待期间用户物理移动鼠标超过该像素阈值即柔和让权返回 `user_takeover`（设 `0` 关闭，不触发永久急停） |
 | `-preserve-clipboard` | `false` | 设为 `true` 时在 `type` 输入前后备份并恢复原剪贴板（默认关闭以省去 2 次 `xsel` fork 及 settle 等待，单次省约 250ms） |
 | `-ocr-model-dir` / `CU_OCR_MODEL_DIR` | `~/.cache/computer-use/ocr` | 内嵌 ONNX 模型目录（PP-OCRv4 + OmniParser `icon_detect.onnx`）；执行一次 `computer-use ocr-init` 后，启动 `mcp` **自动启用** |
 | `-ocr-cuda` | `true` | 内嵌 ONNX 优先尝试 CUDA 加速，若本机无可用 CUDA 自动静默回退 CPU |
 | `-no-ocr` | `false` | 显式关闭 OCR |
 | `-no-ui-det` | `false` | 显式关闭内嵌 OmniParser 图标/控件检测（回退纯 Go 视觉检测） |
 | `-ocr-url` / `CU_OCR_URL` | 空（可选） | 兼容选项：显式覆盖为外部 HTTP OCR 服务地址 |
-| `-ocr-min-score` | `0.65` | OCR 识别框最低置信度阈值 |
+| `-ocr-min-score` | `0.60` | OCR 识别框最低置信度阈值 |
 | `-no-a11y` | `false` | 关闭 Linux AT-SPI2 无障碍树查询（默认开启，可读取按钮/开关 `aria-label`、选中态与输入框值） |
 | `-enable-a11y` | `false` | 启动时通过 D-Bus 开启 `org.a11y.Status.IsEnabled=true`（让 Chromium / Electron 动态暴露网页 DOM 无障碍树） |
 | `-hotkey` | `super+f12` | 全局急停热键（穿透 X11 菜单/全屏 Grab） |
@@ -34,18 +34,16 @@
 
 ## 2. 外部 Agent 配置示例
 
-### 通用 `mcp.json`（Antigravity / Cursor / Claude Desktop 等）
+### 通用 `mcp.json`（Antigravity / Cursor / Claude Desktop / OpenCode 等）
+
+内置默认值已针对 1080p/2K 桌面与外部多模态 Agent 调优，通常**无需传任何额外 flag**：
 
 ```json
 {
   "mcpServers": {
     "computer-use": {
       "command": "/home/devcxl/Projects/computer-use/bin/computer-use",
-      "args": [
-        "mcp",
-        "-coord-scale", "grid_1000",
-        "-max-dim", "896"
-      ],
+      "args": ["mcp"],
       "env": {
         "DISPLAY": ":0"
       }
@@ -59,7 +57,7 @@
 ```bash
 claude mcp add computer-use \
   -e DISPLAY=:0 \
-  -- /home/devcxl/Projects/computer-use/bin/computer-use mcp -coord-scale grid_1000 -max-dim 896
+  -- /home/devcxl/Projects/computer-use/bin/computer-use mcp
 ```
 
 ### 一步启用内嵌中文 OCR 与图标检测（强烈推荐）
