@@ -1,86 +1,119 @@
 # 架构与实现原理
 
-`computer-use` 采用单二进制、零 CGO、高度解耦的 Go 架构，仅引入 `github.com/jezek/xgb` 与 `golang.org/x/image` 两个外部模块，其余全部由 Go 标准库实现。
+`computer-use` 采用高度解耦的 Go 单二进制架构：底层通过纯 Go `xgb` 直连 Linux X11（MIT-SHM 截屏 + XTEST 注入 + EWMH 窗口管理），感知层通过极薄 CGo 桥直连系统 `libonnxruntime.so`（同时保留 `CGO_ENABLED=0` 静态构建兼容）与纯 Go `godbus` 直连 Linux AT-SPI2，外部 Agent 通过官方 MCP Go SDK 以 `stdio` 协议接入。
 
-## 1. 总体数据流
+## 1. 总体架构与数据流
 
-```text
-Capture (xgb 单屏截屏 + JPEG 缩放) + Window (EWMH 焦点 / WM_CLASS / 光标)
-        │
-        ▼
-VisionClient (云端 OpenAI 兼容 HTTP + 最近 10 步滑动窗口轨迹)
-        │
-        ▼
-Action 解析与规范化 (ExtractJSONObject + coord_scale 换算 + Canonical 键名校验)
-        │
-        ▼
-SafetyGate (黑名单热键 / 危险区域终端确认 / Fail-safe)
-        │
-        ▼
-执行层: InputBackend (xgb/xtest)  |  TextInjector (xsel 剪贴板 + 终端特判)
-        │
-        ▼
-Waiter 双阶段帧差校验 (画面稳定等待 → pre/post 生效判定) ──▶ JSONL 审计落盘
+```mermaid
+flowchart TD
+    Agent["外部 Agent (Claude Code / Cursor / OpenCode / Antigravity)<br/>或独立 run 模式的云端 OpenAI 兼容 VLM"] -->|MCP stdio / Runner| Core["mcpserver (4 工具 + 串行锁) / runtime.Runner"]
+
+    subgraph Perception["本地低延迟感知层 (< 200ms)"]
+        SHM["X11 MIT-SHM 截屏 + EWMH 窗口/PID/光标"]
+        OCR["内嵌 ONNX PP-OCRv4 (Det 1280/1600 + Rec + CTC)"]
+        UIDet["内嵌 ONNX OmniParser icon_detect (YOLOv8, ~30ms)"]
+        A11y["Linux AT-SPI2 无障碍树 (godbus, aria-label/checked/value)"]
+        SoM["Set-of-Mark 融合标注 + 16x16 局部防过期指纹"]
+    end
+
+    subgraph Control["安全护栏与执行层"]
+        Gate["SafetyGate (黑名单热键 / 危险区 / 破坏性词 / Fail-safe)"]
+        Takeover["物理鼠标接管检测 (user_takeover) & 30ms 急停协程"]
+        Exec["XTestBackend (unchecked+Sync) | XselClipboard (终端特判)"]
+        Wait["Waiter 自适应双阶段帧差 + nearby_targets 纠偏"]
+    end
+
+    Core --> Perception
+    Perception --> Gate
+    Gate --> Exec
+    Exec --> Wait
+    Wait --> Core
+    Takeover -.-> Core
 ```
-
-后台同时运行一条独立的 `WatchEmergencyStop` 协程，与主循环共享 `context.WithCancelCause`，任意急停条件触发即瞬时取消整条链路。
 
 ## 2. 目录与模块划分
 
 ```text
 computer-use/
-├── cmd/computer-use/main.go      # CLI 入口（probe / smoke / run）
+├── cmd/computer-use/main.go        # CLI 入口（probe / smoke / run / mcp / ocr-init / ocr-probe / ui-probe / a11y-probe）
 ├── internal/
 │   ├── x11/
-│   │   ├── conn.go               # 单一 xgb.Conn、RandR 主屏检测、EWMH Atom 与键码表
-│   │   ├── capture.go            # xproto.GetImage 单屏截屏、BiLinear 缩放与 JPEG/PNG 编码
-│   │   ├── window.go             # _NET_ACTIVE_WINDOW / _NET_WM_NAME / WM_CLASS / 光标查询
-│   │   ├── xtest.go              # InputBackend 的 XTEST 实现（defer 防卡键）
-│   │   └── hotkey.go             # QueryKeymap + QueryPointer 30ms 双保险急停监控
+│   │   ├── conn.go                 # 单一 xgb.Conn、RandR 主屏检测、EWMH Atom 与键码表
+│   │   ├── capture.go              # 主屏截屏入口、BiLinear 缩放与 JPEG/PNG 编码
+│   │   ├── capture_shm.go          # MIT-SHM 共享内存零拷贝截屏（自动 IPC_RMID + GetImage 回退）
+│   │   ├── window.go               # _NET_ACTIVE_WINDOW / _NET_CLIENT_LIST / PID / Bounds / ActivateWindow
+│   │   ├── overlay.go              # CropNormalized、ZoomToMinMaxDim、自适应坐标网格与 Set-of-Mark 编号绘制
+│   │   ├── marks.go                # 纯 Go 视觉控件/图标检测器（未下载 icon_detect.onnx 时的零依赖兜底）
+│   │   ├── xtest.go                # InputBackend 的 XTEST 实现（unchecked 批发送 + Sync + defer 防卡键）
+│   │   └── hotkey.go               # QueryKeymap + QueryPointer 30ms 双保险急停监控
 │   ├── input/
-│   │   ├── backend.go            # InputBackend 与 TextInjector 协议解耦
-│   │   ├── keys.go               # Canonical 键名规范、别名归一化与 keysym 映射
-│   │   └── text.go               # xsel 剪贴板异步保护 + 终端 Ctrl+Shift+V 特判
+│   │   ├── backend.go              # InputBackend / Clipboard / TextInjector 接口解耦
+│   │   ├── keys.go                 # Canonical 键名规范、别名归一化与 keysym 映射
+│   │   └── text.go                 # xsel 剪贴板注入（可选保护）+ 终端 Ctrl+Shift+V 特判
 │   ├── action/
-│   │   └── action.go             # Action 模型、容错 JSON 提取、坐标换算与签名
+│   │   └── action.go               # Action 模型（含 click_text / click_near / wait_for_text / wait_for_change）、坐标换算与签名
+│   ├── ort/
+│   │   ├── ort_cgo.go              # 极薄 CGo 桥接系统 libonnxruntime.so（共享唯一 OrtEnv、CUDA 静默回退 CPU）
+│   │   └── ort_nocgo.go            # CGO_ENABLED=0 编译安全降级 stub
+│   ├── ocr/
+│   │   ├── ppocr.go                # 纯 Go PP-OCRv4 前后处理（DBNet BFS+Unclip / Rec 按宽批处理 / CTC / 帧差缓存）
+│   │   ├── match.go                # 文本规范化、精确/子串评分、字符比例 X 插值、region/occurrence 消歧
+│   │   ├── client.go               # Recognizer 接口 + 可选外部 HTTP OCR 兼容客户端
+│   │   └── download.go             # 多镜像原子化模型下载器（PP-OCRv4 + OmniParser icon_detect.onnx）
+│   ├── uidet/
+│   │   └── detector.go             # 内嵌 OmniParser YOLOv8 ONNX 检测器（640x640 letterbox + NMS + 帧差缓存）
+│   ├── a11y/
+│   │   └── atspi.go                # 纯 Go godbus AT-SPI2 客户端（按 PID 过滤活动窗口、预算遍历、角色/状态/值提取）
+│   ├── mcpserver/
+│   │   ├── server.go               # 4 个 MCP 工具、串行锁、永久急停熔断、防错宽容、序列执行与审计日志
+│   │   ├── ocr.go                  # 窗口/裁剪原生分辨率 OCR、1600 高清重试、AT-SPI2 兜底与 wait_for_text
+│   │   ├── marks.go                # AT-SPI2 + OCR + OmniParser 融合标注、16x16 局部防过期与 nearby_targets
+│   │   └── near.go                 # click_near 定向条带定位、wait_for_change 与物理鼠标接管检测
 │   ├── vision/
-│   │   ├── client.go             # VisionClient 接口、轨迹结构与 ScriptedClient
-│   │   └── openai.go             # net/http 云端 OpenAI 兼容适配器
+│   │   ├── client.go               # VisionClient 接口、滑动轨迹与 ScriptedClient
+│   │   └── openai.go               # net/http 云端 OpenAI 兼容适配器（供 run 模式）
 │   └── runtime/
-│       ├── waiter.go             # 双阶段帧差检测算法（支持大屏 2x2 步长加速）
-│       ├── safety.go             # 规则门控与持久化单协程终端确认
-│       └── runner.go             # 主循环、防死循环状态机与 JSONL 落盘
-└── docs/                         # VitePress 文档站点
+│       ├── waiter.go               # 自适应双阶段帧差检测算法（按宽自动降采样）
+│       ├── safety.go               # 规则门控（黑名单热键 / 危险区 / 破坏性语义关键词）与终端确认
+│       └── runner.go               # run/smoke 主循环、防死循环状态机与 JSONL 落盘
+└── docs/                           # VitePress 文档站点
 ```
 
 ## 3. 核心工程设计亮点
 
+### 共享 ONNX Runtime 桥与零依赖回退
+
+- `internal/ort` 用 ~200 行 CGo 直接封装系统 `onnxruntime_c_api.h`，PP-OCRv4（`det.onnx` + `rec.onnx`）与 OmniParser（`icon_detect.onnx`）共享进程内唯一 `OrtEnv`，避免第三方绑定版本错配；
+- 若用户环境不需要内嵌 AI 模型或需极简静态二进制，`CGO_ENABLED=0` 仍可完整编译通过，视觉定位自动降级至纯 Go 视觉控件检测 + AT-SPI2。
+
+### 多源感知融合（AT-SPI2 + PP-OCRv4 + OmniParser）
+
+- **有文字按钮**：`click_text` 优先走窗口裁剪 PP-OCRv4（`DetLimitSide=1280`，宽屏未命中自动 `1600` 重试），支持字符比例插值避免长框误点；若无可见文字则自动回退 AT-SPI2 `aria-label`。
+- **无文字开关/图标**：
+  - 紧贴文字标签的控件直接用 **`click_near(anchor, direction, kind)`** 一次命中；
+  - 复杂密排界面调用 `desktop_state(zoom)`（或全屏 `include_marks=true`）获得融合三源的 **`[1][2][3]` Set-of-Mark 编号**，通过 **`mark_id`** 零误差点击，且点击前自动过 `16×16` 局部指纹防过期校验。
+
+### MIT-SHM 零拷贝截屏与并行 X11 查询
+
+- `internal/x11/capture_shm.go` 复用单块 SysV 共享内存段配合 `xgb/shm.GetImage` 避开大帧 socket 拷贝，并在 attach 后立即标记 `IPC_RMID` 保证进程异常退出不泄漏共享内存；任何环境异常自动回退 `xproto.GetImage`。
+- `desktop_state` 与 `desktop_sequence` 通过 goroutine 并发执行 `CursorPos`、`ActiveWindow` 与 `CapturePrimary`。
+
 ### 底层输入与文本注入解耦
 
-- `InputBackend` 仅负责原子鼠键事件（`Move`/`MouseDown`/`MouseUp`/`Click`/`Drag`/`Scroll`/`Key`），不包含任何剪贴板或文本逻辑。
-- `TextInjector` 组合 `xsel -b` 与 `InputBackend.Key`：
-  1. 备份用户原剪贴板文本；
-  2. 写入待输入内容，等待 `30ms`；
-  3. 根据当前活动窗口的 `WM_CLASS` 自动选择粘贴热键——命中终端模拟器（`xfce4-terminal`, `alacritty`, `kitty`, `xterm`, `konsole`, `gnome-terminal` 等）发送 `ctrl+shift+v`，其余 GUI 窗口发送 `ctrl+v`；
-  4. 等待 `180ms` 确保目标应用完成 X11 异步 Selection 拉取，最后在 `defer` 中恢复用户原剪贴板。
+- `InputBackend` 仅负责原子鼠键事件（使用 unchecked `FakeInput` 批发送 + 末尾 `Sync()`，单次点击延迟大幅降低），不包含剪贴板或文本逻辑。
+- `TextInjector` 组合 `xsel -b` 与 `InputBackend.Key`：按活动窗口 `WM_CLASS` 自动对终端发送 `ctrl+shift+v`，其余 GUI 发送 `ctrl+v`；MCP 模式默认关闭剪贴板备份恢复（`-preserve-clipboard=false`）省去约 250ms。
 
-### 双阶段帧差校验（不把动画误判为无变化）
+### 自适应双阶段帧差校验（`Waiter`）
 
-传统“等待画面不变、超时判无变化”的策略在终端刷屏、网页 GIF 或闪烁光标下极易误判。`Waiter` 将校验严格拆分为两阶段：
-
-- **阶段 A（画面稳定等待）**：动作后等待初始响应窗口（普通 200ms，回车/双击 400ms），随后每 100ms 采样对比相邻两帧 `DiffRatio`（忽略光标周围 32×32 像素区域，高清屏自动启用 2×2 降采样提速 4 倍）。连续 2 次变化占比 `< 0.1%` 视为稳定；超过 `2s` 仍在变化则直接结束等待并标记为 `still_changing`。
-- **阶段 B（动作生效判定）**：若已稳定，将最终帧 `postFrame` 与执行前 `preFrame` 对比，并结合活动窗口 `ID`/`Title` 是否变更，输出精确的 `changed` 或 `unchanged`。
+- **阶段 A（画面稳定等待）**：普通动作首等 `60ms`（`double_click`/`enter`/`drag` 为 `180ms`），每 `40ms` 对比相邻帧 `DiffRatio`（屏蔽光标周围 32×32 区域，按 `max(1, w/640)` 自动降采样）。`type`/普通 `key`/`scroll` 只需 1 次稳定采样且上限 `600ms`；其余动作连续 2 次变化 `< 0.1%` 判定稳定，上限 `1200ms`（超限标记 `still_changing`）。
+- **阶段 B（动作生效判定）**：稳定后对比 `postFrame` 与 `preFrame` 及窗口切换输出 `changed` / `unchanged`；若 `unchanged` 且为点击动作，自动触发 `nearby_targets` 局部扫描帮助模型一击纠偏。
 
 ### Canonical 键名规范
 
-模型输出常混用 `Return`/`Enter`、`Escape`/`Esc`、`Cmd`/`Meta`/`Super`、`Shift+Ctrl+V` 等不同写法。`internal/input/keys.go` 在解析阶段统一将键名归一化为小写标准名并按固定修饰键顺序（`ctrl` → `shift` → `alt` → `super`）排序，确保：
+`internal/input/keys.go` 将模型可能输出的 `Return`/`Enter`、`Escape`/`Esc`、`Cmd`/`Meta`/`Super`、`Shift+Ctrl+V`、`ctrl++` 等统一归一化为小写标准名并按固定修饰键顺序（`ctrl` → `shift` → `alt` → `super`）排序，确保键码映射与安全黑名单拦截一致可靠。
 
-- `XTestBackend` 查 `GetKeyboardMapping` 映射表精准无误（支持左右修饰键自动回退）；
-- `SafetyGate` 黑名单拦截不会被大小写或修饰键顺序绕过；
-- `Runner` 动作签名去重稳定一致。
+## 4. 扩展边界
 
-## 4. 扩展与演进路线
-
-- **单显示器约束**：当前聚焦主屏（通过 `xgb/randr` 获取偏移与尺寸），规避多屏异构包围盒黑区误差。
-- **按需扩展 `UinputBackend`（M5）**：由于 `InputBackend` 已与上层完全解耦，仅在实测遇到屏蔽 XTEST 合成事件的目标应用或未来迁移 Wayland 时，实现一个 `uinput.go` 即可无缝切换，无需改动任何业务与文本注入代码。
-- 完整的设计取舍与里程碑记录可参阅仓库根目录的 [DESIGN.md](https://github.com/devcxl/computer-use/blob/main/DESIGN.md)。
+- **单主屏约束**：通过 `xgb/randr` 定位主屏偏移与尺寸，规避多屏异构黑区坐标错位；
+- **可插拔输入后端**：`InputBackend` 完全解耦，未来如需支持屏蔽 XTEST 的应用或迁移 Wayland，仅需新增后端实现即可；
+- 早期设计背景与里程碑可参阅仓库根目录的 [DESIGN.md](https://github.com/devcxl/computer-use/blob/main/DESIGN.md)。

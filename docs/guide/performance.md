@@ -1,5 +1,7 @@
 # MCP 调用性能分析与加速优化
 
+> **实施状态更新**：本文档最初基于 v0.1 早期单步 MCP 日志（98 s / 14 次调用）提出 P0 / P1 / P2 优化方向。目前 **P0、P1 及 P2 核心项均已落地**（包括 `desktop_sequence`、`zoom`、`active_window_bounds`、自适应 `Waiter`、可选 `PreserveClipboard`、unchecked `FakeInput`、MIT-SHM 零拷贝截屏、并行 X11 查询，以及内嵌 ONNX PP-OCRv4 + OmniParser 图标检测 + AT-SPI2 + `click_near` + Set-of-Mark `mark_id`）。当前最新用法请参阅 [MCP 模式接入指南](./mcp) 与 [语义定位、图标检测与 AT-SPI2](./semantic-locate)。
+
 本文基于一次真实任务（通过 computer-use MCP 打开微信并给「文件传输助手」发送「你好」）的 `session.jsonl` 审计日志，拆解 MCP 调用耗时构成，并给出可落地的加速方向。
 
 > 测试配置：`-coord-scale grid_1000 -max-dim 1024 -grid`，显示器 2560×1440。

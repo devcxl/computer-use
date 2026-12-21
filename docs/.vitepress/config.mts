@@ -3,7 +3,7 @@ import { defineConfig } from 'vitepress'
 export default defineConfig({
   lang: 'zh-CN',
   title: 'computer-use',
-  description: '轻量级 Linux X11 桌面自动化工具（纯 Go 单二进制 + 云端 VLM）',
+  description: '轻量级 Linux X11 桌面自动化与 MCP Server（Go + MIT-SHM + 内嵌 ONNX OCR/图标检测 + AT-SPI2）',
   base: process.env.VITEPRESS_BASE || '/',
   lastUpdated: true,
 
@@ -32,7 +32,7 @@ export default defineConfig({
           { text: '安全护栏与急停', link: '/guide/safety' },
           { text: '架构与实现原理', link: '/guide/architecture' },
           { text: 'MCP 调用性能分析与加速优化', link: '/guide/performance' },
-          { text: '语义定位与加速方案（RapidOCR 侧车）', link: '/guide/semantic-locate' }
+          { text: '语义定位、图标检测与 AT-SPI2', link: '/guide/semantic-locate' }
         ]
       }
     ],

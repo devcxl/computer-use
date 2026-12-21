@@ -128,10 +128,13 @@ claude mcp add computer-use -e DISPLAY=:0 -- \
 | Flag | 默认值 | 说明 |
 |---|---|---|
 | `-coord-scale` | `grid_1000` | 坐标体系：`grid_1000` / `pixel` / `normalized_1` |
-| `-max-dim` | `896` | 返回截图长边上限（控制图片 token） |
-| `-jpeg-quality` | `68` | JPEG 压缩质量 |
+| `-max-dim` | `1024` | 返回截图长边上限（兼顾 2K 小字清晰度与图片 token） |
+| `-jpeg-quality` | `75` | JPEG 压缩质量 |
+| `-takeover-thresh` | `60` | 序列执行/等待期间用户移动鼠标超阈值即柔和让权（`user_takeover`，`0` 关闭） |
+| `-ocr-min-score` | `0.60` | OCR 识别框最低置信度阈值 |
 | `-no-ocr` / `-no-ui-det` / `-no-a11y` | `false` | 按需关闭 OCR / 图标检测 / 无障碍树 |
-| `-ocr-cuda` | `true` | 优先 CUDA，不可用时自动回退 CPU |
+| `-enable-a11y` | `false` | 启动时开启 `org.a11y.Status.IsEnabled=true`（让 Chrome/Electron 暴露网页 DOM 无障碍树） |
+| `-ocr-cuda` | `true` | 优先 CUDA，不可用时自动静默回退 CPU |
 | `-ocr-model-dir` | `~/.cache/computer-use/ocr` | 内嵌模型目录（可用 `CU_OCR_MODEL_DIR` 覆盖） |
 | `-hotkey` | `super+f12` | 全局急停热键 |
 | `-log-dir` | 空 | 指定后记录 MCP 调用到 `session.jsonl` |
@@ -142,14 +145,13 @@ claude mcp add computer-use -e DISPLAY=:0 -- \
 
 配置 `CU_BASE_URL`、`CU_API_KEY`、`CU_MODEL`、`CU_COORD_SCALE` 后执行 `./bin/computer-use run "<任务>"`，即可用云端 OpenAI 兼容多模态模型驱动本地桌面。支持阿里云百炼、Gemini、OpenRouter、vLLM / llama.cpp 本地服务等，示例与参数见 [docs/guide/configuration.md](./docs/guide/configuration.md)。
 
-## 安全急停
+## 安全护栏与急停
 
-运行期间可通过以下方式在 30ms 内中止并释放按键：
+运行期间提供硬急停、柔和接管与规则门控三层保护：
 
-- 全局急停热键：默认 **`Super+F12`**（支持 `-hotkey` / `CU_HOTKEY` 自定义）
-- 鼠标左上角 Fail-safe：将指针移至主屏左上角 **`(0..5, 0..5)`**
-- 终端中断：`Ctrl+C`
-- MCP 模式下急停后进入永久熔断态，需人工重启/重连 MCP 服务恢复
+- **硬急停（<30ms 中止并释放按键）**：全局热键默认 **`Super+F12`**、鼠标甩至主屏左上角 **`(0..5, 0..5)`** 或终端 **`Ctrl+C`**；MCP 模式下触发后进入永久熔断态，需人工重启/重连恢复。
+- **物理鼠标接管让权**：序列执行/等待期间人手拖动鼠标超过 `60 px`，自动中止剩余步骤并返回 `user_takeover`（不锁死会话）。
+- **规则门控与防过期**：黑名单热键永久拦截；顶部危险区与破坏性按钮关键词（如「彻底删除」「确认支付」）默认需人工确认；`mark_id` 点击前校验 `16×16` 局部指纹防止页面变化后误点（`stale_target`）。
 
 详见 [docs/guide/safety.md](./docs/guide/safety.md)。
 
