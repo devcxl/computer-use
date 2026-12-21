@@ -4,13 +4,43 @@ package ort
 
 /*
 #cgo CFLAGS: -I/usr/include/onnxruntime
-#cgo LDFLAGS: -lonnxruntime
+#cgo LDFLAGS: -ldl
 
+#include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
 #include <onnxruntime_c_api.h>
 
 static OrtEnv* g_ort_env = NULL;
+static const OrtApiBase* (*g_ort_get_api_base)(void) = NULL;
+static char* g_ort_load_err = NULL;
+
+// load_ort_api_base resolves OrtGetApiBase from the system libonnxruntime at
+// runtime so the binary is not tied to the SONAME symbol version of the
+// onnxruntime release it was compiled against.
+static const OrtApiBase* load_ort_api_base(void) {
+    if (g_ort_get_api_base != NULL) {
+        return g_ort_get_api_base();
+    }
+    void* handle = dlopen("libonnxruntime.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!handle) {
+        handle = dlopen("libonnxruntime.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (!handle) {
+        const char* e = dlerror();
+        g_ort_load_err = strdup(e ? e : "libonnxruntime.so.1 not found");
+        return NULL;
+    }
+    void* sym = dlsym(handle, "OrtGetApiBase");
+    if (!sym) {
+        const char* e = dlerror();
+        g_ort_load_err = strdup(e ? e : "OrtGetApiBase not found");
+        dlclose(handle);
+        return NULL;
+    }
+    *(void**)(&g_ort_get_api_base) = sym;
+    return g_ort_get_api_base();
+}
 
 typedef struct {
     const OrtApi* api;
@@ -34,9 +64,9 @@ static int ort_init_env(char** err_out) {
     if (g_ort_env != NULL) {
         return 0;
     }
-    const OrtApiBase* base = OrtGetApiBase();
+    const OrtApiBase* base = load_ort_api_base();
     if (!base) {
-        *err_out = strdup("OrtGetApiBase returned NULL");
+        *err_out = strdup(g_ort_load_err ? g_ort_load_err : "failed to load libonnxruntime.so.1");
         return -1;
     }
     const OrtApi* api = base->GetApi(ORT_API_VERSION);
@@ -53,9 +83,9 @@ static int ort_init_env(char** err_out) {
 }
 
 static ort_handle* ort_create_session(const char* model_path, int want_cuda, int intra_threads, char** err_out) {
-    const OrtApiBase* base = OrtGetApiBase();
+    const OrtApiBase* base = load_ort_api_base();
     if (!base) {
-        *err_out = strdup("OrtGetApiBase returned NULL");
+        *err_out = strdup(g_ort_load_err ? g_ort_load_err : "failed to load libonnxruntime.so.1");
         return NULL;
     }
     const OrtApi* api = base->GetApi(ORT_API_VERSION);
