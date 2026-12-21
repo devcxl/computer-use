@@ -17,10 +17,13 @@
 | `-jpeg-quality` | `68` | JPEG 压缩质量（1–100） |
 | `-image-mode` | `inline` | `inline`（MCP `ImageContent` 直接返图）或 `file`（落盘 `0600` 文件返回路径，适配不支持图像结果的客户端） |
 | `-grid` | `false` | 默认在返回给模型的截图副本上叠加自适应坐标刻度网格（不影响真实桌面与帧差校验；推荐按需在单次调用传 `grid: true`） |
+| `-auto-marks` | `false` | 设为 `true` 时未裁剪全屏 `desktop_state` 也默认绘制 Set-of-Mark 编号（默认仅 `zoom_*/crop_*` 自动开启，全屏按需传 `include_marks: true`） |
+| `-takeover-thresh` | `40` | 序列执行/等待期间用户物理移动鼠标超过该像素阈值即柔和让权返回 `user_takeover`（设 `0` 关闭，不触发永久急停） |
 | `-preserve-clipboard` | `false` | 设为 `true` 时在 `type` 输入前后备份并恢复原剪贴板（默认关闭以省去 2 次 `xsel` fork 及 settle 等待，单次省约 250ms） |
-| `-ocr-model-dir` / `CU_OCR_MODEL_DIR` | `~/.cache/computer-use/ocr` | 内嵌 PP-OCRv4 ONNX 模型目录；执行一次 `computer-use ocr-init` 后，启动 `mcp` **自动启用**，无需额外参数或侧车进程 |
-| `-ocr-cuda` | `true` | 内嵌 OCR 优先尝试 CUDA 加速，若本机无可用 CUDA 自动静默回退 CPU |
-| `-no-ocr` | `false` | 显式关闭 OCR（即使本地已下载模型） |
+| `-ocr-model-dir` / `CU_OCR_MODEL_DIR` | `~/.cache/computer-use/ocr` | 内嵌 ONNX 模型目录（PP-OCRv4 + OmniParser `icon_detect.onnx`）；执行一次 `computer-use ocr-init` 后，启动 `mcp` **自动启用** |
+| `-ocr-cuda` | `true` | 内嵌 ONNX 优先尝试 CUDA 加速，若本机无可用 CUDA 自动静默回退 CPU |
+| `-no-ocr` | `false` | 显式关闭 OCR |
+| `-no-ui-det` | `false` | 显式关闭内嵌 OmniParser 图标/控件检测（回退纯 Go 视觉检测） |
 | `-ocr-url` / `CU_OCR_URL` | 空（可选） | 兼容选项：显式覆盖为外部 HTTP OCR 服务地址 |
 | `-ocr-min-score` | `0.65` | OCR 识别框最低置信度阈值 |
 | `-no-a11y` | `false` | 关闭 Linux AT-SPI2 无障碍树查询（默认开启，可读取按钮/开关 `aria-label`、选中态与输入框值） |
@@ -59,13 +62,15 @@ claude mcp add computer-use \
   -- /home/devcxl/Projects/computer-use/bin/computer-use mcp -coord-scale grid_1000 -max-dim 896
 ```
 
-### 一步启用内嵌中文 OCR（强烈推荐）
+### 一步启用内嵌中文 OCR 与图标检测（强烈推荐）
 
-只需运行一次模型初始化（约 15 MB，从 ModelScope / HuggingFace 自动拉取 PP-OCRv4 权重），之后启动 `computer-use mcp` 会**零配置自动加载内嵌 OCR**（无需 Python 或额外常驻进程）：
+只需运行一次模型初始化（PP-OCRv4 约 15 MB + OmniParser `icon_detect.onnx` 约 11.6 MB，自动走 ModelScope / `hf-mirror` / HuggingFace），之后启动 `computer-use mcp` 会**零配置自动加载内嵌 OCR 与 UI 图标检测**（无需 Python 或额外常驻进程）：
 
 ```bash
 ./bin/computer-use ocr-init
-./bin/computer-use ocr-probe probe.jpg   # 可选：实测识别结果与耗时
+./bin/computer-use ocr-probe probe.jpg                     # 可选：实测中文 OCR
+./bin/computer-use ui-probe -out marked.png probe.jpg      # 可选：实测 OmniParser 图标/开关检测
+./bin/computer-use a11y-probe                              # 可选：检测本机 AT-SPI2 无障碍树状态
 ```
 
 ### 面向高速/通用多模态模型（如 DeepSeek V4.1 Flash）的调优建议
@@ -91,17 +96,17 @@ claude mcp add computer-use \
 - 返回：`halted` 状态、`coord_scale`、主屏与缩放图尺寸、`view_bounds`、光标坐标、活动窗口（ID / PID / 标题 / `WM_CLASS` + **`active_window_bounds`**）、可选 `ocr` / `marks` / `ui_elements` / `clipboard`，以及 `ImageContent`（或 `file` 模式下的 `file_path`）。
 
 ### `desktop_sequence`（推荐：批量原子动作）
-一次提交 1~20 个连续动作（如 `[activate app="wechat", click_text "文件传输助手", type "你好", key "enter"]` 或 `[click mark_id=2, type "标题", click_text "立即发布" (region="bottom"), wait_for_text "发布成功"]`），大幅削减外部 LLM 往返回合：
-- 入参：`steps`（动作数组，支持 `click`/`double_click`/`right_click`/`drag`/`scroll`/`key`/`type`/`wait`/`activate`/`click_text`/`wait_for_text`；点击类动作支持直接传 **`mark_id`** 精准命中图标/开关中心，也兼容 `click`+`text` 自动转 `click_text`；每步支持 `delay_ms` 与 `confirm_danger_zone`）、`step_delay_ms`（默认 `60ms`）、`include_screenshot`（默认 `true`，仅末尾返回 1 张图）、`grid`。
-- 执行特性：每步执行前均实时检查安全门控、急停熔断与 Fail-safe；`click_text` / `mark_id` 解析出的坐标强制经过 `SafetyGate` 校验；`click_text` 在 OCR 未命中时自动提升检测分辨率至 `1600` 重试，并进一步回退 AT-SPI2 `aria-label`（可直接点无文字图标按钮）。
+一次提交 1~20 个连续动作（如 `[activate app="wechat", click_text "文件传输助手", type "你好", key "enter"]` 或 `[click_near anchor="无限配额" direction="right" kind="control", click_text "立即发布" expect_change=true, wait_for_change]`），大幅削减外部 LLM 往返回合：
+- 入参：`steps`（动作数组，支持 `click`/`double_click`/`right_click`/`drag`/`scroll`/`key`/`type`/`wait`/`activate`/`click_text`/`click_near`/`wait_for_text`/`wait_for_change`；点击支持 **`mark_id`** 并带局部像素指纹防过期校验 `stale_target`；每步支持 `expect_change`、`delay_ms` 与 `confirm_danger_zone`）、`step_delay_ms`（默认 `60ms`）、`include_screenshot`（默认 `true`，仅末尾返回 1 张图）、`grid`。
+- 执行特性：每步执行前均实时检查安全门控、急停熔断、Fail-safe、**物理鼠标接管（`user_takeover` 柔和让权）**与 `mark_id` 局部防过期；`click_text` / `click_near` 命中高危破坏性按钮词（如「彻底删除」「确认支付」）自动触发 `needs_confirmation`。
 
 ### `desktop_action`（单步写操作）
 串行执行单个原子操作，自动经过安全门控、XTEST/剪贴板注入与自适应双阶段帧差校验：
-- 入参：`type`（`click` / `double_click` / `right_click` / `drag` / `scroll` / `key` / `type` / `wait` / `activate` / **`click_text`** / **`wait_for_text`**）、**`mark_id`**（来自最新 `marks` / `ui_elements` / `nearby_targets`）、坐标/语义与动作参数、`include_screenshot`（默认 `true`）、`grid`、`confirm_danger_zone`。
-- `activate` 动作：通过 `app`（匹配 `WM_CLASS` / 实例 / 标题子串，取最匹配且未最小化的窗口）或 `window_id`（来自 `desktop_windows`）直接聚焦并恢复已有窗口，例如 `{"type":"activate","app":"wechat"}`。
-- `click_text` / `wait_for_text`（运行一次 `computer-use ocr-init` 即自动启用）：详见[内嵌 OCR、Set-of-Mark 与 AT-SPI2 语义定位](./semantic-locate)。
+- 入参：`type`（`click` / `double_click` / `right_click` / `drag` / `scroll` / `key` / `type` / `wait` / `activate` / **`click_text`** / **`click_near`** / **`wait_for_text`** / **`wait_for_change`**）、**`mark_id`**（来自最新 `marks` / `ui_elements` / `nearby_targets`，执行前校验局部指纹防止误点过期界面）、坐标/语义与动作参数、`include_screenshot`（默认 `true`）、`grid`、`confirm_danger_zone`。
+- `click_near` 动作：无需 `zoom` 即可直接点击文字锚点旁边的无文字开关/图标/输入框，例如 `{"type":"click_near","anchor":"无限配额","direction":"right","kind":"control"}` 或 `{"type":"click_near","anchor":"sk-","direction":"right","kind":"icon"}`。
+- `activate` 动作：通过 `app`（匹配 `WM_CLASS` / 实例 / 标题子串，取最匹配且未最小化的窗口）或 `window_id`（来自 `desktop_windows`）直接聚焦并恢复已有窗口。
 - **点空安全纠偏（`nearby_targets`）**：若点击返回 `outcome="unchanged"`，服务端不盲目乱点邻近像素，而是快速扫描点击点周边 ±130×90 px 内的控件并返回 `nearby_targets`（含 `mark_id` 与精确中心），下一轮直接按 `mark_id` 点中，无需额外 `zoom`。
-- 返回：`status`（`ok` / `blocked` / `needs_confirmation` / `loop_guard` / `not_found` / `ambiguous` / `halted`）、双阶段校验结果（`changed` / `unchanged` / `still_changing` / `waited` / `matched` / `timeout`）、可选 `ocr` / `nearby_targets`、最新窗口几何与动作后截图。
+- 返回：`status`（`ok` / `blocked` / `needs_confirmation` / `loop_guard` / `not_found` / `ambiguous` / `stale_target` / `user_takeover` / `unchanged` / `halted`）、双阶段校验结果（`changed` / `unchanged` / `still_changing` / `waited` / `matched` / `timeout` / `takeover`）、可选 `ocr` / `nearby_targets`、最新窗口几何与动作后截图。
 
 ## 4. MCP 模式安全与急停熔断
 

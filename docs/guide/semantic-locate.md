@@ -133,8 +133,10 @@ flowchart TD
    - 接入 `click_text`、`wait_for_text`、`mark_id`、`nearby_targets` 与 `desktop_state(include_ocr / include_marks / include_ui / include_clipboard)`；
    - 所有解析坐标强制经过 `SafetyGate`（危险区确认/黑名单/急停熔断完全复用）；
    - 补齐 `InMemoryTransports` 端到端 `-race` 单测。
-4. **后续按需：轻量 UI 图标检测 ONNX 模型**
-   - 若极低对比度扁平图标在纯 Go 视觉检测 + AT-SPI2 之外仍有漏检，可直接复用现有 `ort_cgo.go` 接入 ~10 MB 的 YOLOv8-UI ONNX 模型增强 `marks` 召回。
+4. **已完成：内嵌 OmniParser `icon_detect` ONNX + `click_near` + 可控性增强 + MIT-SHM**
+   - 抽离公共 `internal/ort/` CGo 桥（PP-OCRv4 与 OmniParser 共享唯一 `OrtEnv`），接入 11.6 MB 的 `icon_detect.onnx`（实测 CPU 推理仅 **30 ms**），`buildRegionMarks` 与 `click_near` 自动融合 AT-SPI2 + PP-OCRv4 + OmniParser；
+   - 新增 **`click_near`**（锚点相对定位开关/图标/输入框，零 zoom 命中）、**`wait_for_change`**、步级 **`expect_change: true`**、**`mark_id` 16×16 局部指纹防过期校验（`stale_target`）**、**物理鼠标接管检测（`user_takeover` 柔和让权）**与高危破坏性按钮词确认；
+   - X11 截屏升级为 **MIT-SHM 共享内存零拷贝**（自动 `IPC_RMID` 防泄漏，异常无感回退 `xproto.GetImage`）。
 
 ## 7. 已知边界
 
