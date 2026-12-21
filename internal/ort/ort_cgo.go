@@ -1,6 +1,6 @@
 //go:build cgo
 
-package ocr
+package ort
 
 /*
 #cgo CFLAGS: -I/usr/include/onnxruntime
@@ -44,7 +44,7 @@ static int ort_init_env(char** err_out) {
         *err_out = strdup("OrtApi version unavailable");
         return -1;
     }
-    OrtStatus* st = api->CreateEnv(ORT_LOGGING_LEVEL_FATAL, "computer-use-ocr", &g_ort_env);
+    OrtStatus* st = api->CreateEnv(ORT_LOGGING_LEVEL_FATAL, "computer-use-ort", &g_ort_env);
     if (st) {
         *err_out = dup_ort_status(api, st);
         return -1;
@@ -254,19 +254,22 @@ import (
 	"unsafe"
 )
 
-// ortSession wraps a single ONNX Runtime inference session.
-type ortSession struct {
+// Session wraps a single ONNX Runtime inference session backed by system libonnxruntime.so.
+type Session struct {
 	mu        sync.Mutex
 	handle    *C.ort_handle
 	usingCUDA bool
 }
 
-const embeddedOCRSupported = true
-
 var (
 	ortEnvOnce sync.Once
 	ortEnvErr  error
 )
+
+// Supported reports whether this binary was built with CGo ONNX Runtime support.
+func Supported() bool {
+	return true
+}
 
 func initORTEnv() error {
 	ortEnvOnce.Do(func() {
@@ -283,7 +286,8 @@ func initORTEnv() error {
 	return ortEnvErr
 }
 
-func newORTSession(modelPath string, wantCUDA bool, intraThreads int) (*ortSession, error) {
+// NewSession loads modelPath into an ONNX Runtime session, attempting CUDA first when wantCUDA is true.
+func NewSession(modelPath string, wantCUDA bool, intraThreads int) (*Session, error) {
 	if err := initORTEnv(); err != nil {
 		return nil, err
 	}
@@ -304,17 +308,19 @@ func newORTSession(modelPath string, wantCUDA bool, intraThreads int) (*ortSessi
 		}
 		return nil, fmt.Errorf("ort load %q: %s", modelPath, msg)
 	}
-	return &ortSession{
+	return &Session{
 		handle:    h,
 		usingCUDA: h.using_cuda != 0,
 	}, nil
 }
 
-func (s *ortSession) UsingCUDA() bool {
+// UsingCUDA reports whether this session is executing on the CUDA provider.
+func (s *Session) UsingCUDA() bool {
 	return s.usingCUDA
 }
 
-func (s *ortSession) RunFloat32(inData []float32, inShape []int64) ([]float32, []int64, error) {
+// RunFloat32 executes a single float32 input -> float32 output inference pass.
+func (s *Session) RunFloat32(inData []float32, inShape []int64) ([]float32, []int64, error) {
 	if len(inData) == 0 || len(inShape) == 0 {
 		return nil, nil, fmt.Errorf("empty input tensor")
 	}
@@ -351,11 +357,13 @@ func (s *ortSession) RunFloat32(inData []float32, inShape []int64) ([]float32, [
 		}
 		return nil, nil, fmt.Errorf("ort run: %s", msg)
 	}
-	defer C.free(unsafe.Pointer(outPtr))
+	if outPtr != nil {
+		defer C.free(unsafe.Pointer(outPtr))
+	}
 
 	n := int(outLen)
 	goOut := make([]float32, n)
-	if n > 0 {
+	if n > 0 && outPtr != nil {
 		cSlice := unsafe.Slice((*float32)(unsafe.Pointer(outPtr)), n)
 		copy(goOut, cSlice)
 	}
@@ -367,7 +375,8 @@ func (s *ortSession) RunFloat32(inData []float32, inShape []int64) ([]float32, [
 	return goOut, goShape, nil
 }
 
-func (s *ortSession) Close() error {
+// Close releases the underlying ONNX Runtime session resources.
+func (s *Session) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.handle != nil {

@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	ModelDetFile  = "det.onnx"
-	ModelRecFile  = "rec.onnx"
-	ModelDictFile = "dict.txt"
+	ModelDetFile   = "det.onnx"
+	ModelRecFile   = "rec.onnx"
+	ModelDictFile  = "dict.txt"
+	ModelUIDetFile = "icon_detect.onnx"
 )
 
 type modelArtifact struct {
@@ -51,6 +52,17 @@ var ppocrV4Artifacts = []modelArtifact{
 	},
 }
 
+var uiDetArtifact = modelArtifact{
+	Name:    ModelUIDetFile,
+	MinSize: 2_000_000, // OmniParser icon_detect YOLOv8 ONNX (~25-40 MB)
+	URLs: []string{
+		"https://hf-mirror.com/onnx-community/OmniParser-icon_detect/resolve/main/onnx/model.onnx",
+		"https://huggingface.co/onnx-community/OmniParser-icon_detect/resolve/main/onnx/model.onnx",
+		"https://hf-mirror.com/onnx-community/OmniParser-v2.0_icon_detect/resolve/main/onnx/model.onnx",
+		"https://huggingface.co/onnx-community/OmniParser-v2.0_icon_detect/resolve/main/onnx/model.onnx",
+	},
+}
+
 // DefaultModelDir returns ~/.cache/computer-use/ocr (respecting XDG_CACHE_HOME).
 func DefaultModelDir() string {
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
@@ -76,8 +88,22 @@ func ModelsReady(dir string) bool {
 	return true
 }
 
-// DownloadModels downloads PP-OCRv4 ONNX models and dictionary into dir with multi-mirror fallback.
+// UIDetReady reports whether icon_detect.onnx exists and is valid in dir.
+func UIDetReady(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	st, err := os.Stat(filepath.Join(dir, uiDetArtifact.Name))
+	return err == nil && !st.IsDir() && st.Size() >= uiDetArtifact.MinSize
+}
+
+// DownloadModels downloads PP-OCRv4 models and (by default) OmniParser icon_detect.onnx into dir.
 func DownloadModels(ctx context.Context, dir string, force bool, progress io.Writer) error {
+	return DownloadModelsWithOptions(ctx, dir, force, true, progress)
+}
+
+// DownloadModelsWithOptions downloads PP-OCRv4 models and optionally OmniParser icon_detect.onnx into dir.
+func DownloadModelsWithOptions(ctx context.Context, dir string, force bool, includeUI bool, progress io.Writer) error {
 	if strings.TrimSpace(dir) == "" {
 		dir = DefaultModelDir()
 	}
@@ -85,9 +111,15 @@ func DownloadModels(ctx context.Context, dir string, force bool, progress io.Wri
 		return fmt.Errorf("create model dir %q: %w", dir, err)
 	}
 
-	client := &http.Client{Timeout: 5 * time.Minute}
+	artifacts := make([]modelArtifact, 0, len(ppocrV4Artifacts)+1)
+	artifacts = append(artifacts, ppocrV4Artifacts...)
+	if includeUI {
+		artifacts = append(artifacts, uiDetArtifact)
+	}
 
-	for _, a := range ppocrV4Artifacts {
+	client := &http.Client{Timeout: 8 * time.Minute}
+
+	for _, a := range artifacts {
 		dst := filepath.Join(dir, a.Name)
 		if !force {
 			if st, err := os.Stat(dst); err == nil && !st.IsDir() && st.Size() >= a.MinSize {

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"computer-use/internal/ort"
 )
 
 // PPOCRConfig configures the embedded ONNX Runtime PP-OCRv4 engine.
@@ -52,8 +54,8 @@ func DefaultPPOCRConfig() PPOCRConfig {
 // PPOCREngine runs PP-OCRv4 (Det + Rec) directly in-process via ONNX Runtime.
 type PPOCREngine struct {
 	cfg     PPOCRConfig
-	detSess *ortSession
-	recSess *ortSession
+	detSess *ort.Session
+	recSess *ort.Session
 	dict    []string
 
 	inferMu sync.Mutex
@@ -68,7 +70,7 @@ var _ Recognizer = (*PPOCREngine)(nil)
 
 // EmbeddedSupported reports whether this binary was built with CGo ONNX Runtime support.
 func EmbeddedSupported() bool {
-	return embeddedOCRSupported
+	return ort.Supported()
 }
 
 // NewPPOCREngine loads det.onnx, rec.onnx, and dict.txt and prepares ONNX Runtime sessions.
@@ -119,12 +121,12 @@ func NewPPOCREngine(cfg PPOCRConfig) (*PPOCREngine, error) {
 		return nil, fmt.Errorf("load ocr dict: %w", err)
 	}
 
-	detSess, err := newORTSession(cfg.DetPath, cfg.UseCUDA, cfg.IntraThreads)
+	detSess, err := ort.NewSession(cfg.DetPath, cfg.UseCUDA, cfg.IntraThreads)
 	if err != nil {
 		return nil, fmt.Errorf("load ocr det model: %w", err)
 	}
 
-	recSess, err := newORTSession(cfg.RecPath, cfg.UseCUDA, cfg.IntraThreads)
+	recSess, err := ort.NewSession(cfg.RecPath, cfg.UseCUDA, cfg.IntraThreads)
 	if err != nil {
 		_ = detSess.Close()
 		return nil, fmt.Errorf("load ocr rec model: %w", err)
