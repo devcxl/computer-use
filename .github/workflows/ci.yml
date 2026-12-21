@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ORT_VERSION: 1.29.0
+
+jobs:
+  test:
+    name: Vet, Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install ONNX Runtime (for CGO / embedded OCR build)
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz" -o /tmp/onnxruntime.tgz
+          tar -xzf /tmp/onnxruntime.tgz -C /tmp
+          sudo mkdir -p /usr/include/onnxruntime
+          sudo cp -r "/tmp/onnxruntime-linux-x64-${ORT_VERSION}/include/"* /usr/include/onnxruntime/
+          sudo cp -r "/tmp/onnxruntime-linux-x64-${ORT_VERSION}/lib/"* /usr/local/lib/
+          sudo ldconfig
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test (race)
+        run: go test -race -count=1 ./...
+
+      - name: go build (CGO + embedded ONNX Runtime)
+        run: |
+          set -euo pipefail
+          go build -trimpath -o bin/computer-use ./cmd/computer-use
+
+      - name: go build (CGO disabled static binary)
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/computer-use-static ./cmd/computer-use
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: docs/pnpm-lock.yaml
+
+      - name: Build VitePress docs
+        working-directory: docs
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm run build
