@@ -33,7 +33,7 @@
 | [capture_shm.go](https://github.com/devcxl/computer-use/blob/main/internal/x11/capture_shm.go) | **MIT-SHM 共享内存零拷贝截屏**（复用单块 SHM 段，自动 `IPC_RMID` 防泄漏，异常回退 `xproto.GetImage`） | 避免每次 2560×1440 截屏经 Unix socket 拷贝 14.7 MB |
 | [waiter.go](https://github.com/devcxl/computer-use/blob/main/internal/runtime/waiter.go) | **自适应双阶段帧差等待**：首等 `60ms`（慢动作 `180ms`）、`40ms` 轮询、`type`/`key`/`scroll` 1 次稳定采样上限 `600ms`、常规上限 `1200ms`，按 `max(1, w/640)` 自动降采样 | 单次动作 `wait_ms` 从早期 450–655 ms 显著下降 |
 | [xtest.go](https://github.com/devcxl/computer-use/blob/main/internal/x11/xtest.go) | 改为 unchecked `FakeInput` 批发送 + 末尾一次 `Sync()` | 消除多步键鼠事件的串行 X11 往返 |
-| [text.go](https://github.com/devcxl/computer-use/blob/main/internal/input/text.go) | MCP 模式默认 `-preserve-clipboard=false`，省去 2 次额外 `xsel` fork 与恢复等待 | 单次 `type` 节省约 **250 ms** |
+| [text.go](https://github.com/devcxl/computer-use/blob/main/internal/input/text.go) | MCP 模式默认 `-preserve-clipboard=false`，省去 2 次额外 `xsel` fork 与 `120ms` settle 等待 | 单次 `type` 节省约 **150–200 ms** |
 | [server.go](https://github.com/devcxl/computer-use/blob/main/internal/mcpserver/server.go) | `CursorPos`、`ActiveWindow` 与 `CapturePrimary` 通过 goroutine 并发查询；OCR 与 OmniParser 均内置 `DiffRatio < 0.001` 帧缓存 | 并行压缩 X11 查询延迟，静态画面重复定位 `<1 ms` |
 
 ## 4. 后续可选演进方向

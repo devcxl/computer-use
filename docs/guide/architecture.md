@@ -101,7 +101,7 @@ computer-use/
 ### 底层输入与文本注入解耦
 
 - `InputBackend` 仅负责原子鼠键事件（使用 unchecked `FakeInput` 批发送 + 末尾 `Sync()`，单次点击延迟大幅降低），不包含剪贴板或文本逻辑。
-- `TextInjector` 组合 `xsel -b` 与 `InputBackend.Key`：按活动窗口 `WM_CLASS` 自动对终端发送 `ctrl+shift+v`，其余 GUI 发送 `ctrl+v`；MCP 模式默认关闭剪贴板备份恢复（`-preserve-clipboard=false`）省去约 250ms。
+- `TextInjector` 组合 `xsel -b` 与 `InputBackend.Key`：按活动窗口 `WM_CLASS` 自动对终端发送 `ctrl+shift+v`，其余 GUI 发送 `ctrl+v`；MCP 模式默认关闭剪贴板备份恢复（`-preserve-clipboard=false`），省去 2 次 `xsel` fork 及 `120ms` settle 等待（约 150–200ms）。
 
 ### 自适应双阶段帧差校验（`Waiter`）
 

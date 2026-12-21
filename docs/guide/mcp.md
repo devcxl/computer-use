@@ -19,7 +19,7 @@
 | `-grid` | `false` | 默认在返回给模型的截图副本上叠加自适应坐标刻度网格（不影响真实桌面与帧差校验；推荐按需在单次调用传 `grid: true`） |
 | `-auto-marks` | `false` | 设为 `true` 时未裁剪全屏 `desktop_state` 也默认绘制 Set-of-Mark 编号（默认仅 `zoom_*/crop_*` 自动开启，全屏按需传 `include_marks: true`） |
 | `-takeover-thresh` | `60` | 序列执行/等待期间用户物理移动鼠标超过该像素阈值即柔和让权返回 `user_takeover`（设 `0` 关闭，不触发永久急停） |
-| `-preserve-clipboard` | `false` | 设为 `true` 时在 `type` 输入前后备份并恢复原剪贴板（默认关闭以省去 2 次 `xsel` fork 及 settle 等待，单次省约 250ms） |
+| `-preserve-clipboard` | `false` | 设为 `true` 时在 `type` 输入前后备份并恢复原剪贴板（默认关闭以省去 2 次 `xsel` fork 及 120ms settle 等待，单次省约 150–200ms） |
 | `-ocr-model-dir` / `CU_OCR_MODEL_DIR` | `~/.cache/computer-use/ocr` | 内嵌 ONNX 模型目录（PP-OCRv4 + OmniParser `icon_detect.onnx`）；执行一次 `computer-use ocr-init` 后，启动 `mcp` **自动启用** |
 | `-ocr-cuda` | `true` | 内嵌 ONNX 优先尝试 CUDA 加速，若本机无可用 CUDA 自动静默回退 CPU |
 | `-no-ocr` | `false` | 显式关闭 OCR |
@@ -71,13 +71,13 @@ claude mcp add computer-use \
 ./bin/computer-use a11y-probe                              # 可选：检测本机 AT-SPI2 无障碍树状态
 ```
 
-### 面向高速/通用多模态模型（如 DeepSeek V4.1 Flash）的调优建议
+### 面向高速/通用多模态模型（如 DeepSeek V4.1 Flash）的定位优先级
 
-如果你发现模型点击小按钮容易偏移，推荐按以下顺序微调，无需改动任何代码：
+如果你发现模型点击小按钮或无文字图标容易偏移，推荐按以下顺序使用，无需改动代码：
 
-1. **开启坐标网格叠加**：在 `args` 中追加 `"-grid"`，让截图边缘带有 `0, 100, ..., 1000` 刻度参考线；
-2. **善用局部裁剪放大**：模型可在调用 `desktop_state` 时传入 `crop_x / crop_y / crop_w / crop_h` 放大密排区域（放大图会自动标注**全局坐标刻度**，看完直接点无需换算）；
-3. **测试坐标标尺**：如果不确定所用模型对 `grid_1000` 还是 `pixel` 更准，只需在配置里切换 `"-coord-scale", "pixel"` 对比 2~3 次点击即可确定。
+1. **优先语义动作**：带文字控件用 `click_text`，标签旁的开关/输入框/复制图标用 `click_near(anchor, direction, kind)`（零 `zoom`、零坐标估算）；
+2. **密排图标区用 `zoom` + `mark_id`**：调用 `desktop_state(zoom_x, zoom_y)` 会自动绘制 Set-of-Mark 编号 `[1][2][3]` 并返回精确 `marks`，下一轮直接传 `mark_id` 点击（无视网格估算误差）；
+3. **空白区或特殊场景再走网格/标尺**：按需在单次调用传 `grid: true`；若模型更擅长像素坐标，可在配置里切换 `"-coord-scale", "pixel"`。
 
 ## 3. 暴露的 MCP 工具说明
 
@@ -90,7 +90,7 @@ claude mcp add computer-use \
 
 ### `desktop_state`（只读）
 获取当前主屏状态，不改变桌面：
-- 入参：`include_screenshot`（默认 `true`）、`include_ocr`（默认 `false`；传 `zoom_*`/`crop_*` 时自动对**原生分辨率裁剪图**做 OCR，小字识别率大幅提升）、`include_marks`（传 `zoom_*`/`crop_*` 时**默认自动开启**，融合 AT-SPI2 + OCR + 纯 Go 视觉图标/开关检测，在放大图上绘制 `[1][2][3]` Set-of-Mark 编号并返回精确 `marks` 坐标）、`include_ui`（默认 `false`，查询当前窗口 AT-SPI2 交互控件及其 `role / checked / value` 状态）、`include_clipboard`（默认 `false`，按需读取 X11 剪贴板文本，最多 8 KB）、`ocr_scope`（`window` / `screen`）、`grid`（可选覆盖 `-grid`）、**`zoom_x / zoom_y / zoom_radius`** 或 `crop_x / crop_y / crop_w / crop_h`。
+- 入参：`include_screenshot`（默认 `true`）、`include_ocr`（默认 `false`；传 `zoom_*`/`crop_*` 时自动对**原生分辨率裁剪图**做 OCR，小字识别率大幅提升）、`include_marks`（传 `zoom_*`/`crop_*` 时**默认自动开启**，融合 AT-SPI2 + 原生 OCR + OmniParser `icon_detect.onnx`（未下载时回退纯 Go 视觉检测），在放大图上绘制 `[1][2][3]` Set-of-Mark 编号并返回精确 `marks` 坐标）、`include_ui`（默认 `false`，查询当前窗口 AT-SPI2 交互控件及其 `role / checked / value` 状态）、`include_clipboard`（默认 `false`，按需读取 X11 剪贴板文本，最多 8 KB）、`ocr_scope`（`window` / `screen`）、`grid`（可选覆盖 `-grid`）、**`zoom_x / zoom_y / zoom_radius`** 或 `crop_x / crop_y / crop_w / crop_h`。
 - 返回：`halted` 状态、`coord_scale`、主屏与缩放图尺寸、`view_bounds`、光标坐标、活动窗口（ID / PID / 标题 / `WM_CLASS` + **`active_window_bounds`**）、可选 `ocr` / `marks` / `ui_elements` / `clipboard`，以及 `ImageContent`（或 `file` 模式下的 `file_path`）。
 
 ### `desktop_sequence`（推荐：批量原子动作）
@@ -106,13 +106,16 @@ claude mcp add computer-use \
 - **点空安全纠偏（`nearby_targets`）**：若点击返回 `outcome="unchanged"`，服务端不盲目乱点邻近像素，而是快速扫描点击点周边 ±130×90 px 内的控件并返回 `nearby_targets`（含 `mark_id` 与精确中心），下一轮直接按 `mark_id` 点中，无需额外 `zoom`。
 - 返回：`status`（`ok` / `blocked` / `needs_confirmation` / `loop_guard` / `not_found` / `ambiguous` / `stale_target` / `user_takeover` / `unchanged` / `halted`）、双阶段校验结果（`changed` / `unchanged` / `still_changing` / `waited` / `matched` / `timeout` / `takeover`）、可选 `ocr` / `nearby_targets`、最新窗口几何与动作后截图。
 
-## 4. MCP 模式安全与急停熔断
+## 4. MCP 模式安全、接管与急停熔断
 
-1. **串行防踩踏**：服务端对并发到达的 `desktop_action` 自动加锁排队，避免鼠标与 `xsel` 剪贴板冲突。
+1. **串行防踩踏**：服务端对并发到达的 4 个 MCP 工具调用均通过 `execMu` 自动串行排队，避免鼠标与 `xsel` 剪贴板冲突。
 2. **永久急停熔断（Latch）**：
    - 人工按下 `Super+F12` 或将鼠标甩至主屏左上角 `(0..5, 0..5)` → 30ms 内立即打断正在执行的动作并释放全部修饰键/鼠标键；
-   - **MCP Server 进程不退出**（避免部分客户端自动重启继续乱点），而是进入永久 `halted = true` 熔断态，拒绝一切后续 `desktop_action`（返回 `isError: true`），必须由人工重启/重连 MCP 服务才能恢复。
-3. **规则门控与防高速空转**：
-   - 黑名单热键（`alt+f4`、`ctrl+alt+delete`、`super+l` 等）永远 `blocked`，传 `confirm_danger_zone=true` 也无法绕过；
-   - 危险区域（如顶部系统面板）默认返回 `needs_confirmation`，引导 Agent 先向用户确认；
-   - 连续 2 次 `unchanged` 自动返回纠偏 `hint`，连续 4 次相同位置无效点击触发 `loop_guard` 软拦截，防止高速模型空转。
+   - **MCP Server 进程不退出**（避免部分客户端自动重启继续乱点），而是进入永久 `halted = true` 熔断态，拒绝一切后续 `desktop_action` 与 `desktop_sequence`（返回 `isError: true`），必须由人工重启/重连 MCP 服务才能恢复。
+3. **物理鼠标接管让权（`user_takeover`）**：
+   - 序列步间或 `wait_for_change` / `expect_change` 等待期间，用户物理拖动鼠标超过 `-takeover-thresh`（默认 `60 px`）即柔和中止剩余步骤并返回 `status: "user_takeover"`，不锁死会话。
+4. **规则门控、局部防过期与防空转**：
+   - 黑名单热键（`alt+f4`、`ctrl+alt+delete`、`super+l`、急停热键等）永远 `blocked`，传 `confirm_danger_zone=true` 也无法绕过；
+   - 危险区域（顶部系统面板）与高危破坏性按钮关键词（如「彻底删除」「确认支付」）默认返回 `needs_confirmation`；
+   - `mark_id` 点击前校验 `window_id` 与 `16×16` 局部指纹，页面突变时拒绝误点并返回 `stale_target`；
+   - 连续 2 次 `unchanged` 自动返回纠偏 `hint`，连续 4 次相同位置无效点击触发 `loop_guard` 软拦截。

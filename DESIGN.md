@@ -1,6 +1,6 @@
 # computer-use 设计文档
 
-> 当前实现环境：Manjaro Linux + Xfce + X11（Go 1.24+），同时提供 **stdio MCP Server（推荐主模式）** 与 **独立云端 VLM `run` 模式**；默认构建启用进程内嵌 ONNX Runtime（PP-OCRv4 + OmniParser `icon_detect.onnx`），同时保留 `CGO_ENABLED=0` 零 CGO 静态构建兼容。
+> 当前实现环境：Manjaro Linux + Xfce + X11（Go 版本见 `go.mod`），同时提供 **stdio MCP Server（推荐主模式）** 与 **独立云端 VLM `run` 模式**；默认构建启用进程内嵌 ONNX Runtime（PP-OCRv4 + OmniParser `icon_detect.onnx`），同时保留 `CGO_ENABLED=0` 零 CGO 静态构建兼容。
 
 ## 1. 目标与边界
 
@@ -106,7 +106,7 @@ computer-use/
 ### 4.1 底层输入与文本注入解耦
 
 - `InputBackend` 仅负责原子鼠键事件（`Move`/`MouseDown`/`MouseUp`/`Click`/`Drag`/`Scroll`/`Key`），`XTestBackend` 使用 unchecked `FakeInput` 批发送并在结尾 `Sync()`，所有按下的修饰键/鼠标键由 `defer` 逆序释放防卡键。
-- `TextInjector` 组合 `xsel -b` 与 `InputBackend.Key`，根据活动窗口 `WM_CLASS` 对终端自动切 `ctrl+shift+v`；MCP 模式默认 `-preserve-clipboard=false` 避免每次 `type` 多付 ~250ms 剪贴板备份/恢复开销。
+- `TextInjector` 组合 `xsel -b` 与 `InputBackend.Key`，根据活动窗口 `WM_CLASS` 对终端自动切 `ctrl+shift+v`；MCP 模式默认 `-preserve-clipboard=false` 省去 2 次 `xsel` 备份/恢复与 `120ms` settle 等待。
 
 ### 4.2 坐标标尺与多源语义定位
 

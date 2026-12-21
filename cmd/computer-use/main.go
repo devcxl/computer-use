@@ -426,7 +426,7 @@ func cmdMCP(args []string) error {
 	grid := fs.Bool("grid", defMCP.GridOverlay, "overlay coordinate reference grid on screenshots by default")
 	autoMarks := fs.Bool("auto-marks", defMCP.AutoMarks, "overlay Set-of-Mark badges on uncropped full-screen desktop_state by default")
 	takeoverThresh := fs.Int("takeover-thresh", defMCP.TakeoverThresh, "unexpected pointer movement in pixels that pauses a running sequence as user_takeover (0 to disable)")
-	preserveClipboard := fs.Bool("preserve-clipboard", false, "backup and restore clipboard on type action (adds ~250ms per type)")
+	preserveClipboard := fs.Bool("preserve-clipboard", false, "backup and restore clipboard on type action (adds 2 xsel calls + 120ms settle)")
 	ocrModelDir := fs.String("ocr-model-dir", envOr("CU_OCR_MODEL_DIR", defOCR.ModelDir), "embedded ONNX model directory (PP-OCRv4 + icon_detect, auto-loaded when ready)")
 	ocrCUDA := fs.Bool("ocr-cuda", defOCR.UseCUDA, "use CUDA GPU acceleration for embedded ONNX models (falls back to CPU automatically)")
 	ocrURL := fs.String("ocr-url", envOr("CU_OCR_URL", ""), "optional external HTTP OCR endpoint override")

@@ -7,7 +7,7 @@
 ### 系统要求
 
 - **操作系统**：Linux（X11 图形会话，推荐 Xfce 等遵循 EWMH 规范的窗口管理器）
-- **Go 工具链**：Go 1.24+（编译阶段需要；若直接下载 Release 二进制或 Arch 包则无需安装 Go）
+- **Go 工具链**：与 `go.mod` 匹配的版本（仅源码编译阶段需要；直接下载 Release 二进制或 Arch 包则无需安装 Go）
 - **运行期依赖**：
   - `xsel`：用于中文/多行文本粘贴注入与可选剪贴板读取
   - `xorg-xrandr`：多屏环境下识别主屏偏移与分辨率
@@ -16,7 +16,8 @@
 在 Manjaro / Arch Linux 上安装系统依赖：
 
 ```bash
-sudo pacman -S xsel xorg-xrandr onnxruntime
+# onnxruntime-cpu 可替换为 onnxruntime-cuda（有 NVIDIA GPU 时）
+sudo pacman -S xsel xorg-xrandr onnxruntime-cpu
 ```
 
 > 可选：如需运行 M1 冒烟测试，建议安装 `xfce4-terminal`（未安装时会自动回退至 `xterm`）。

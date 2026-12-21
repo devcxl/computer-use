@@ -1,6 +1,6 @@
 # computer-use
 
-轻量级 Linux X11 桌面自动化工具与 MCP Server：纯 Go 单二进制 + 内嵌 ONNX Runtime（PP-OCRv4 中文 OCR / OmniParser 图标检测 / AT-SPI2 无障碍），面向 Manjaro + Xfce + X11，可接入外部 MCP Agent 或独立运行云端 OpenAI 兼容 VLM。
+轻量级 Linux X11 桌面自动化工具与 MCP Server：Go 单二进制 + 内嵌 ONNX Runtime（PP-OCRv4 中文 OCR / OmniParser 图标检测 / AT-SPI2 无障碍，支持零 CGO 静态构建），面向 Manjaro + Xfce + X11，可接入外部 MCP Agent 或独立运行云端 OpenAI 兼容 VLM。
 
 ## 特性
 
