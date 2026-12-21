@@ -20,6 +20,7 @@ import (
 	"computer-use/internal/input"
 	"computer-use/internal/ocr"
 	"computer-use/internal/runtime"
+	"computer-use/internal/uidet"
 	"computer-use/internal/x11"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -36,32 +37,37 @@ type Config struct {
 	ImageFormat   string            // Default: jpeg
 	JPEGQuality   int               // Default: 80
 	ImageMode     string            // inline (default) | file
-	GridOverlay   bool              // Default: false (can also be toggled per-call)
-	AutoDenyHigh  bool              // If true, never allow confirm_danger_zone override
-	ActionTimeout time.Duration     // Default: 20s per tool call
-	LogDir        string            // Optional directory for session.jsonl & file-mode frames
+	GridOverlay    bool              // Default: false (can also be toggled per-call)
+	AutoMarks      bool              // Default: false (if true, full-screen desktop_state also draws Set-of-Mark badges)
+	TakeoverThresh int               // Pixels of unexpected pointer movement triggering user_takeover (default 40, <0 disables)
+	AutoDenyHigh   bool              // If true, never allow confirm_danger_zone override
+	ActionTimeout  time.Duration     // Default: 20s per tool call
+	LogDir         string            // Optional directory for session.jsonl & file-mode frames
 }
 
 // DefaultConfig returns balanced defaults tuned for external LLM agents.
 func DefaultConfig() Config {
 	return Config{
-		CoordScale:    action.ScaleGrid1000,
-		MaxImageDim:   896,
-		ImageFormat:   "jpeg",
-		JPEGQuality:   68,
-		ImageMode:     ImageModeInline,
-		GridOverlay:   false,
-		ActionTimeout: 20 * time.Second,
+		CoordScale:     action.ScaleGrid1000,
+		MaxImageDim:    896,
+		ImageFormat:    "jpeg",
+		JPEGQuality:    68,
+		ImageMode:      ImageModeInline,
+		GridOverlay:    false,
+		AutoMarks:      false,
+		TakeoverThresh: 40,
+		ActionTimeout:  20 * time.Second,
 	}
 }
 
-// Dependencies wires desktop IO, safety gate, post-action waiter, and optional OCR/a11y/clipboard into the MCP server.
+// Dependencies wires desktop IO, safety gate, post-action waiter, and optional OCR/UIDet/a11y/clipboard into the MCP server.
 type Dependencies struct {
 	Env       runtime.DesktopEnv
 	Backend   input.InputBackend
 	Text      input.TextInjector
 	Clipboard input.Clipboard // Optional X11 clipboard reader for desktop_state(include_clipboard=true)
 	OCR       ocr.Recognizer  // Optional embedded ONNX or HTTP OCR engine
+	UIDet     uidet.Detector  // Optional embedded OmniParser ONNX UI icon/control detector
 	A11y      a11y.Provider   // Optional Linux AT-SPI2 accessibility tree provider
 	Safety    *runtime.SafetyGate
 	Waiter    *runtime.Waiter
@@ -88,7 +94,7 @@ type StateInput struct {
 
 // SequenceStep defines one atomic action inside desktop_sequence.
 type SequenceStep struct {
-	Type              string   `json:"type" jsonschema:"Atomic action type: click, double_click, right_click, drag, scroll, key, type, wait, activate, click_text, or wait_for_text."`
+	Type              string   `json:"type" jsonschema:"Atomic action type: click, double_click, right_click, drag, scroll, key, type, wait, activate, click_text, click_near, wait_for_text, or wait_for_change."`
 	MarkID            *int     `json:"mark_id,omitempty" jsonschema:"Target mark ID from the latest desktop_state marks/ui_elements or unchanged nearby_targets (replaces x/y for click, double_click, right_click)."`
 	X                 *float64 `json:"x,omitempty" jsonschema:"Target X coordinate in coord_scale."`
 	Y                 *float64 `json:"y,omitempty" jsonschema:"Target Y coordinate in coord_scale."`
@@ -101,17 +107,22 @@ type SequenceStep struct {
 	DurationMs        *int     `json:"duration_ms,omitempty" jsonschema:"Wait duration in ms for wait action (default 1000, max 10000)."`
 	WindowID          *uint32  `json:"window_id,omitempty" jsonschema:"Target window_id from desktop_windows for activate action."`
 	App               *string  `json:"app,omitempty" jsonschema:"Target app name, WM_CLASS, or title substring for activate action."`
-	MatchMode         string   `json:"match_mode,omitempty" jsonschema:"OCR match mode for click_text/wait_for_text: contains (default) or exact."`
-	Scope             string   `json:"scope,omitempty" jsonschema:"OCR scope for click_text/wait_for_text: window (default) or screen."`
-	Region            string   `json:"region,omitempty" jsonschema:"Optional region filter for click_text/wait_for_text: top, bottom, left, right, or center."`
+	Anchor            *string  `json:"anchor,omitempty" jsonschema:"Anchor label text for click_near (e.g. '无限配额' or 'sk-')."`
+	Direction         string   `json:"direction,omitempty" jsonschema:"Direction from anchor for click_near: right (default), left, below, or above."`
+	Kind              string   `json:"kind,omitempty" jsonschema:"Control kind filter for click_near: any (default), icon, control, a11y, or input."`
+	Index             *int     `json:"index,omitempty" jsonschema:"Zero-based nearest target index along direction for click_near (default 0)."`
+	MatchMode         string   `json:"match_mode,omitempty" jsonschema:"OCR match mode for click_text/click_near/wait_for_text: contains (default) or exact."`
+	Scope             string   `json:"scope,omitempty" jsonschema:"OCR scope for click_text/click_near/wait_for_text: window (default) or screen."`
+	Region            string   `json:"region,omitempty" jsonschema:"Optional region filter for click_text/click_near/wait_for_text: top, bottom, left, right, or center."`
 	Occurrence        *int     `json:"occurrence,omitempty" jsonschema:"Match index when multiple occurrences exist (0=first, -1=last). Omit to fail safely on ambiguity."`
 	OffsetX           *float64 `json:"offset_x,omitempty" jsonschema:"Optional X offset in coord_scale added to matched text center (e.g. click input field beside label)."`
 	OffsetY           *float64 `json:"offset_y,omitempty" jsonschema:"Optional Y offset in coord_scale added to matched text center."`
-	Button            string   `json:"button,omitempty" jsonschema:"Mouse button for click_text: left (default), double, or right."`
-	TimeoutMs         *int     `json:"timeout_ms,omitempty" jsonschema:"Timeout in ms for wait_for_text (default 5000, max 30000)."`
+	Button            string   `json:"button,omitempty" jsonschema:"Mouse button for click_text/click_near: left (default), double, or right."`
+	TimeoutMs         *int     `json:"timeout_ms,omitempty" jsonschema:"Timeout in ms for wait_for_text/wait_for_change (default 5000, max 30000)."`
+	ExpectChange      bool     `json:"expect_change,omitempty" jsonschema:"If true, verify screen or active window changed after this step (up to 600ms) and abort sequence with nearby_targets if unchanged."`
 	DelayMs           *int     `json:"delay_ms,omitempty" jsonschema:"Optional delay in ms after this step before the next step (default step_delay_ms, max 5000)."`
 	Reason            string   `json:"reason,omitempty" jsonschema:"Brief description of intent for audit logging."`
-	ConfirmDangerZone bool     `json:"confirm_danger_zone,omitempty" jsonschema:"Set true only after explicit human confirmation for a danger-zone click/drag."`
+	ConfirmDangerZone bool     `json:"confirm_danger_zone,omitempty" jsonschema:"Set true only after explicit human confirmation for a danger-zone or high-risk semantic action."`
 }
 
 // SequenceInput defines parameters for the desktop_sequence batch tool.
@@ -124,7 +135,7 @@ type SequenceInput struct {
 
 // ActionInput defines parameters for the desktop_action tool.
 type ActionInput struct {
-	Type              string   `json:"type" jsonschema:"Atomic action type: click, double_click, right_click, drag, scroll, key, type, wait, activate, click_text, or wait_for_text."`
+	Type              string   `json:"type" jsonschema:"Atomic action type: click, double_click, right_click, drag, scroll, key, type, wait, activate, click_text, click_near, wait_for_text, or wait_for_change."`
 	MarkID            *int     `json:"mark_id,omitempty" jsonschema:"Target mark ID from the latest desktop_state marks/ui_elements or unchanged nearby_targets (replaces x/y for click, double_click, right_click)."`
 	X                 *float64 `json:"x,omitempty" jsonschema:"Target X coordinate in the configured coord_scale."`
 	Y                 *float64 `json:"y,omitempty" jsonschema:"Target Y coordinate in the configured coord_scale."`
@@ -137,18 +148,22 @@ type ActionInput struct {
 	DurationMs        *int     `json:"duration_ms,omitempty" jsonschema:"Wait duration in milliseconds for wait action (default 1000, max 10000)."`
 	WindowID          *uint32  `json:"window_id,omitempty" jsonschema:"Target window_id from desktop_windows for activate action."`
 	App               *string  `json:"app,omitempty" jsonschema:"Target app name, WM_CLASS, or title substring for activate action."`
-	MatchMode         string   `json:"match_mode,omitempty" jsonschema:"OCR match mode for click_text/wait_for_text: contains (default) or exact."`
-	Scope             string   `json:"scope,omitempty" jsonschema:"OCR scope for click_text/wait_for_text: window (default) or screen."`
-	Region            string   `json:"region,omitempty" jsonschema:"Optional region filter for click_text/wait_for_text: top, bottom, left, right, or center."`
+	Anchor            *string  `json:"anchor,omitempty" jsonschema:"Anchor label text for click_near (e.g. '无限配额' or 'sk-')."`
+	Direction         string   `json:"direction,omitempty" jsonschema:"Direction from anchor for click_near: right (default), left, below, or above."`
+	Kind              string   `json:"kind,omitempty" jsonschema:"Control kind filter for click_near: any (default), icon, control, a11y, or input."`
+	Index             *int     `json:"index,omitempty" jsonschema:"Zero-based nearest target index along direction for click_near (default 0)."`
+	MatchMode         string   `json:"match_mode,omitempty" jsonschema:"OCR match mode for click_text/click_near/wait_for_text: contains (default) or exact."`
+	Scope             string   `json:"scope,omitempty" jsonschema:"OCR scope for click_text/click_near/wait_for_text: window (default) or screen."`
+	Region            string   `json:"region,omitempty" jsonschema:"Optional region filter for click_text/click_near/wait_for_text: top, bottom, left, right, or center."`
 	Occurrence        *int     `json:"occurrence,omitempty" jsonschema:"Match index when multiple occurrences exist (0=first, -1=last). Omit to fail safely on ambiguity."`
 	OffsetX           *float64 `json:"offset_x,omitempty" jsonschema:"Optional X offset in coord_scale added to matched text center."`
 	OffsetY           *float64 `json:"offset_y,omitempty" jsonschema:"Optional Y offset in coord_scale added to matched text center."`
-	Button            string   `json:"button,omitempty" jsonschema:"Mouse button for click_text: left (default), double, or right."`
-	TimeoutMs         *int     `json:"timeout_ms,omitempty" jsonschema:"Timeout in ms for wait_for_text (default 5000, max 30000)."`
+	Button            string   `json:"button,omitempty" jsonschema:"Mouse button for click_text/click_near: left (default), double, or right."`
+	TimeoutMs         *int     `json:"timeout_ms,omitempty" jsonschema:"Timeout in ms for wait_for_text/wait_for_change (default 5000, max 30000)."`
 	Reason            string   `json:"reason,omitempty" jsonschema:"Brief description of intent for audit logging."`
 	IncludeScreenshot *bool    `json:"include_screenshot,omitempty" jsonschema:"Include post-action screenshot after UI stabilizes (default true)."`
 	Grid              *bool    `json:"grid,omitempty" jsonschema:"Overlay coordinate reference grid on the post-action screenshot."`
-	ConfirmDangerZone bool     `json:"confirm_danger_zone,omitempty" jsonschema:"Set true only after explicit human confirmation for a danger-zone click/drag (never bypasses blocked key combos)."`
+	ConfirmDangerZone bool     `json:"confirm_danger_zone,omitempty" jsonschema:"Set true only after explicit human confirmation for a danger-zone or high-risk semantic action (never bypasses blocked key combos)."`
 }
 
 // WindowsInput defines parameters for the desktop_windows tool.
@@ -241,7 +256,7 @@ type sequenceStepResult struct {
 }
 
 type sequencePayload struct {
-	Status             string               `json:"status"` // ok | blocked | needs_confirmation | not_found | ambiguous | halted
+	Status             string               `json:"status"` // ok | blocked | needs_confirmation | not_found | ambiguous | stale_target | unchanged | user_takeover | halted
 	Outcome            string               `json:"outcome,omitempty"`
 	Reason             string               `json:"reason,omitempty"`
 	Hint               string               `json:"hint,omitempty"`
@@ -255,6 +270,7 @@ type sequencePayload struct {
 	Cursor             cursorMeta           `json:"cursor"`
 	ActiveWindow       x11.WindowInfo       `json:"active_window"`
 	ActiveWindowBounds *windowBoundsMeta    `json:"active_window_bounds,omitempty"`
+	NearbyTargets      []uiMarkEntry        `json:"nearby_targets,omitempty"`
 	Screenshot         *screenshotMeta      `json:"screenshot,omitempty"`
 }
 
@@ -337,6 +353,9 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 	}
 	if cfg.ActionTimeout <= 0 {
 		cfg.ActionTimeout = def.ActionTimeout
+	}
+	if cfg.TakeoverThresh == 0 {
+		cfg.TakeoverThresh = def.TakeoverThresh
 	}
 	if deps.Logger == nil {
 		deps.Logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -445,14 +464,14 @@ func (s *Server) serverInstructions() string {
 	}
 	ocrHint := ""
 	if s.deps.OCR != nil || s.deps.A11y != nil {
-		ocrHint = "(5) Semantic locating is enabled: prefer click_text and wait_for_text inside desktop_sequence for labeled controls (click_text also falls back to AT-SPI2 aria-labels for icon buttons); pass include_ocr=true or include_ui=true (for switch/checkbox/input state) on desktop_state. "
+		ocrHint = "(5) Semantic locating is enabled: prefer click_text, click_near (e.g. click switch/icon right of a label without zooming), wait_for_text, and wait_for_change inside desktop_sequence; pass include_ocr=true, include_marks=true (full-screen icon/button Set-of-Mark), or include_ui=true (switch/input state) on desktop_state. "
 	}
 	return fmt.Sprintf(
 		"Controls the local Linux X11 primary monitor (%dx%d). Coordinate scale: %s (%s). "+
 			"Efficiency rules: (1) Call desktop_state once at the start; do NOT call desktop_state again right after desktop_action or desktop_sequence because they already return the updated screenshot. "+
-			"(2) Prefer desktop_sequence to batch deterministic multi-step actions (e.g. [click_text, type, key enter]) in ONE tool call. "+
-			"(3) For tiny icon buttons or toggle switches, call desktop_state with zoom_x/zoom_y (it auto-draws Set-of-Mark numbered badges [1],[2],... and returns exact marks), then click using mark_id instead of estimating coordinates; if a click returns outcome=unchanged with nearby_targets, click the matching nearby mark_id directly without zooming. "+
-			"(4) Use desktop_windows + activate to focus apps; when copying secrets across apps, paste directly with key ctrl+v rather than reading into context (use desktop_state include_clipboard=true only if you must inspect clipboard text). "+
+			"(2) Prefer desktop_sequence to batch deterministic multi-step actions (use expect_change=true on critical submit/navigation steps so the sequence aborts safely if a click misses). "+
+			"(3) For unlabeled icons/switches next to labels, use click_near(anchor, direction, kind) directly; otherwise call desktop_state(zoom_x, zoom_y) or include_marks=true to get numbered Set-of-Mark badges and click via mark_id. If a click returns unchanged with nearby_targets, click the matching mark_id without zooming. "+
+			"(4) Use desktop_windows + activate to focus apps; transfer secrets via key ctrl+v rather than reading into context (use include_clipboard=true only when needed). If status=user_takeover, pause and let the user finish or re-observe. "+
 			"%s"+
 			"If emergency stop is triggered by the user, immediately stop all desktop actions and report to the user.",
 		mon.Width, mon.Height, s.cfg.CoordScale, coordHint, ocrHint,
@@ -496,9 +515,9 @@ func (s *Server) registerTools() {
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name: "desktop_action",
 		Description: fmt.Sprintf(
-			"Execute one atomic X11 desktop action (click, double_click, right_click, drag, scroll, key, type, wait, activate, click_text, wait_for_text), "+
+			"Execute one atomic X11 desktop action (click, double_click, right_click, drag, scroll, key, type, wait, activate, click_text, click_near, wait_for_text, wait_for_change), "+
 				"wait for UI stability, and return verification outcome plus updated screenshot. "+
-				"For tiny icons/switches from zoom marks or unchanged nearby_targets, pass mark_id instead of x/y. "+
+				"For unlabeled switches/icons beside text, use click_near(anchor, direction, kind); for zoom/full-screen marks or unchanged nearby_targets, pass mark_id instead of x/y. "+
 				"For 2+ deterministic consecutive steps, prefer desktop_sequence. Coordinates use coord_scale=%q.",
 			s.cfg.CoordScale,
 		),
@@ -513,8 +532,8 @@ func (s *Server) registerTools() {
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name: "desktop_sequence",
 		Description: fmt.Sprintf(
-			"Execute a batch of 1..20 atomic X11 actions consecutively in ONE round-trip (click/mark_id, click_text, wait_for_text, type, key, activate, scroll, drag, wait) "+
-				"with safety checks on every step, no intermediate screenshots, and ONE final UI stabilization + screenshot at the end. "+
+			"Execute a batch of 1..20 atomic X11 actions consecutively in ONE round-trip (click/mark_id, click_text, click_near, wait_for_text, wait_for_change, type, key, activate, scroll, drag, wait) "+
+				"with safety checks, optional per-step expect_change verification, physical mouse takeover detection, and ONE final screenshot at the end. "+
 				"Strongly preferred over multiple single desktop_action turns. Coordinates use coord_scale=%q.",
 			s.cfg.CoordScale,
 		),
@@ -697,9 +716,8 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 	}
 	hasCrop := cropX != nil || cropY != nil || cropW != nil || cropH != nil
 
-	// Auto-enable Set-of-Mark numbered badges on zoomed/cropped views so VLMs can click tiny
-	// icons/switches via mark_id instead of visually estimating grid coordinates.
-	includeMarks := hasCrop
+	// Auto-enable Set-of-Mark numbered badges on zoomed/cropped views (or full-screen if AutoMarks is configured).
+	includeMarks := hasCrop || s.cfg.AutoMarks
 	if in.IncludeMarks != nil {
 		includeMarks = *in.IncludeMarks
 	}
@@ -787,10 +805,12 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 	var overlayMarks []x11.OverlayMark
 	if includeMarks && frame != nil {
 		targetRect := frame.Bounds()
+		maxM := 45
 		if hasCrop && !cropRect.Empty() {
 			targetRect = cropRect
+			maxM = 28
 		}
-		entries, overlays, cache := s.buildRegionMarks(ctx, frame, targetRect, mon, win, encW, encH, cropOCRScan, nil, 28)
+		entries, overlays, cache := s.buildRegionMarks(ctx, frame, targetRect, mon, win, encW, encH, cropOCRScan, nil, maxM)
 		if len(entries) > 0 {
 			payload.Marks = entries
 			overlayMarks = overlays
@@ -799,7 +819,7 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 	}
 
 	if includeUI {
-		uiElems, uiCache, uerr := s.buildWindowUIElements(ctx, mon, win, encW, encH)
+		uiElems, uiCache, uerr := s.buildWindowUIElements(ctx, frame, mon, win, encW, encH)
 		if uerr != nil {
 			s.deps.Logger.Warn("AT-SPI2 UI query failed", "err", uerr)
 		} else if len(uiElems) > 0 {
@@ -888,6 +908,10 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 		DurationMs: in.DurationMs,
 		WindowID:   in.WindowID,
 		App:        in.App,
+		Anchor:     in.Anchor,
+		Direction:  in.Direction,
+		Kind:       in.Kind,
+		Index:      in.Index,
 		MatchMode:  in.MatchMode,
 		Scope:      in.Scope,
 		Region:     in.Region,
@@ -967,7 +991,7 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 
 	// Create per-action cancellable context wired to emergency stop latch.
 	actTimeout := s.cfg.ActionTimeout
-	if act.Type == action.ActWaitForText && act.TimeoutMs != nil {
+	if (act.Type == action.ActWaitForText || act.Type == action.ActWaitForChange) && act.TimeoutMs != nil {
 		if need := time.Duration(*act.TimeoutMs)*time.Millisecond + 3*time.Second; need > actTimeout {
 			actTimeout = need
 		}
@@ -1017,7 +1041,63 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 		useGrid = *in.Grid
 	}
 
-	if act.Type == action.ActWaitForText {
+	if in.MarkID != nil {
+		if cm, ok := s.lastMarks[*in.MarkID]; ok {
+			if stale, staleReason := isMarkStale(preFrame, win, cm); stale {
+				px, py := action.NormToScreen(cm.nx, cm.ny, mon.X, mon.Y, mon.Width, mon.Height)
+				payload.Status = "stale_target"
+				payload.Reason = staleReason
+				payload.Hint = "Target area changed since mark_id was captured. Inspect nearby_targets or the fresh screenshot before clicking."
+				payload.Cursor = cur
+				payload.ActiveWindow = win
+				payload.ActiveWindowBounds = s.formatWindowBounds(win.Bounds, mon, encW, encH)
+				payload.NearbyTargets = s.detectNearbyTargets(actCtx, preFrame, px-mon.X, py-mon.Y, mon, win, encW, encH)
+				var imgContent *mcp.ImageContent
+				if includeImg && preFrame != nil {
+					if meta, ic, perr := s.prepareScreenshot(preFrame, mon, useGrid, nil, nil, nil, nil, "action"); perr == nil {
+						payload.Screenshot = meta
+						imgContent = ic
+					}
+				}
+				s.writeAudit("desktop_action", in, payload, start)
+				return buildToolResult(payload, imgContent, false), nil, nil
+			}
+		}
+	}
+
+	if act.Type == action.ActWaitForChange {
+		initPt := image.Pt(cx, cy)
+		changed, takeoverReason, lastFrame, lastWin, elapsedMs, err := s.executeWaitForChange(actCtx, preFrame, act, mon, win, &initPt)
+		if err != nil {
+			if halted, reason := s.IsHalted(); halted || errors.Is(context.Cause(actCtx), runtime.ErrEmergencyStop) {
+				haltPayload := actionPayload{
+					Status:     "halted",
+					Reason:     fmt.Sprintf("EMERGENCY STOP TRIGGERED during wait_for_change (%s). Stop all actions and report to the user.", reason),
+					CoordScale: string(s.cfg.CoordScale),
+				}
+				s.writeAudit("desktop_action", in, haltPayload, start)
+				return buildToolResult(haltPayload, nil, true), nil, nil
+			}
+			return nil, nil, fmt.Errorf("wait_for_change: %w", err)
+		}
+		postFrame = lastFrame
+		postWin = lastWin
+		payload.WaitMs = elapsedMs
+		if takeoverReason != "" {
+			payload.Status = "user_takeover"
+			payload.Outcome = "takeover"
+			payload.Reason = takeoverReason
+			payload.Hint = "The human user moved the pointer. Pause automation and re-observe before continuing."
+		} else if changed {
+			payload.Outcome = "changed"
+			s.consecutiveUnchanged = 0
+			s.lastUnchangedSig = ""
+			s.sameUnchangedCount = 0
+		} else {
+			payload.Outcome = "timeout"
+			payload.Hint = "No visible screen or window change occurred before timeout."
+		}
+	} else if act.Type == action.ActWaitForText {
 		matched, ocrInfo, lastFrame, lastWin, elapsedMs, err := s.executeWaitForText(actCtx, preFrame, act, mon, win, encW, encH)
 		if err != nil {
 			if halted, reason := s.IsHalted(); halted || errors.Is(context.Cause(actCtx), runtime.ErrEmergencyStop) {
@@ -1048,16 +1128,30 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 		}
 	} else {
 		execAct := act
-		if act.Type == action.ActClickText {
-			resolved, ocrInfo, locStatus, locReason, locHint, err := s.resolveClickText(actCtx, preFrame, act, mon, win, encW, encH)
-			if err != nil {
-				return nil, nil, fmt.Errorf("click_text locate: %w", err)
+		if act.Type == action.ActClickText || act.Type == action.ActClickNear {
+			var (
+				resolved  action.Action
+				ocrInfo   *ocrLocateInfo
+				nearCands []uiMarkEntry
+				locStatus string
+				locReason string
+				locHint   string
+				locErr    error
+			)
+			if act.Type == action.ActClickNear {
+				resolved, ocrInfo, nearCands, locStatus, locReason, locHint, locErr = s.resolveClickNear(actCtx, preFrame, act, mon, win, encW, encH)
+			} else {
+				resolved, ocrInfo, locStatus, locReason, locHint, locErr = s.resolveClickText(actCtx, preFrame, act, mon, win, encW, encH)
+			}
+			if locErr != nil {
+				return nil, nil, fmt.Errorf("%s locate: %w", act.Type, locErr)
 			}
 			payload.OCR = ocrInfo
 			if locStatus != "ok" {
 				payload.Status = locStatus
 				payload.Reason = locReason
 				payload.Hint = locHint
+				payload.NearbyTargets = nearCands
 				payload.Cursor = cur
 				payload.ActiveWindow = win
 				payload.ActiveWindowBounds = s.formatWindowBounds(win.Bounds, mon, encW, encH)
@@ -1071,13 +1165,13 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 				s.writeAudit("desktop_action", in, payload, start)
 				return buildToolResult(payload, imgContent, false), nil, nil
 			}
-			// Always gate the OCR-resolved coordinates through SafetyGate before clicking.
+			// Always gate the resolved coordinates through SafetyGate before clicking.
 			resolvedGate := s.deps.Safety.Evaluate(resolved)
 			switch resolvedGate.Verdict {
 			case runtime.VerdictBlock:
 				payload.Status = "blocked"
 				payload.Reason = resolvedGate.Reason
-				payload.Hint = "Resolved click_text target is blocked by safety policy."
+				payload.Hint = "Resolved target is blocked by safety policy."
 				payload.Cursor = cur
 				payload.ActiveWindow = win
 				payload.ActiveWindowBounds = s.formatWindowBounds(win.Bounds, mon, encW, encH)
@@ -1086,7 +1180,7 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 			case runtime.VerdictConfirm:
 				if s.cfg.AutoDenyHigh {
 					payload.Status = "blocked"
-					payload.Reason = "resolved click_text target auto-denied: " + resolvedGate.Reason
+					payload.Reason = "resolved target auto-denied: " + resolvedGate.Reason
 					payload.Cursor = cur
 					payload.ActiveWindow = win
 					payload.ActiveWindowBounds = s.formatWindowBounds(win.Bounds, mon, encW, encH)
@@ -1096,7 +1190,7 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 				if !in.ConfirmDangerZone {
 					payload.Status = "needs_confirmation"
 					payload.Reason = resolvedGate.Reason
-					payload.Hint = "OCR target landed in a danger zone. Ask the human user for explicit confirmation before retrying with confirm_danger_zone=true."
+					payload.Hint = "Resolved target landed in a danger zone. Ask the human user for explicit confirmation before retrying with confirm_danger_zone=true."
 					payload.Cursor = cur
 					payload.ActiveWindow = win
 					payload.ActiveWindowBounds = s.formatWindowBounds(win.Bounds, mon, encW, encH)
@@ -1271,6 +1365,10 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 			DurationMs: st.DurationMs,
 			WindowID:   st.WindowID,
 			App:        st.App,
+			Anchor:     st.Anchor,
+			Direction:  st.Direction,
+			Kind:       st.Kind,
+			Index:      st.Index,
 			MatchMode:  st.MatchMode,
 			Scope:      st.Scope,
 			Region:     st.Region,
@@ -1332,7 +1430,7 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 
 	seqTimeout := max(s.cfg.ActionTimeout, time.Duration(len(in.Steps))*5*time.Second)
 	for _, a := range normalized {
-		if a.Type == action.ActWaitForText && a.TimeoutMs != nil {
+		if (a.Type == action.ActWaitForText || a.Type == action.ActWaitForChange) && a.TimeoutMs != nil {
 			seqTimeout += time.Duration(*a.TimeoutMs) * time.Millisecond
 		}
 	}
@@ -1379,6 +1477,7 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 	curWin := preWin
 	var lastExecuted action.Action
 	var lastStepFrame *image.RGBA
+	var botCursor *image.Point
 	hasExecuted := false
 
 	for i, act := range normalized {
@@ -1396,6 +1495,87 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "halted", Reason: err.Error()})
 				break
 			}
+			// Soft physical user takeover check: if user dragged pointer away from our last automated position.
+			if botCursor != nil && s.cfg.TakeoverThresh > 0 {
+				if reason := checkTakeoverDelta(curCX, curCY, *botCursor, s.cfg.TakeoverThresh); reason != "" {
+					payload.Status = "user_takeover"
+					payload.Outcome = "takeover"
+					payload.Reason = fmt.Sprintf("step %d aborted: %s", i, reason)
+					payload.Hint = "Human user took over the mouse. Pause and re-observe before continuing."
+					results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "user_takeover", Reason: reason})
+					goto finalize
+				}
+			}
+		}
+
+		// Local pixel fingerprint stale check for mark_id steps.
+		if in.Steps[i].MarkID != nil {
+			if cm, ok := s.lastMarks[*in.Steps[i].MarkID]; ok {
+				checkFrame := preFrame
+				if i > 0 {
+					if f, ferr := s.deps.Env.CapturePrimary(); ferr == nil {
+						checkFrame = f
+					}
+					if w, werr := s.deps.Env.ActiveWindow(); werr == nil {
+						curWin = w
+					}
+				}
+				if stale, staleReason := isMarkStale(checkFrame, curWin, cm); stale {
+					px, py := action.NormToScreen(cm.nx, cm.ny, mon.X, mon.Y, mon.Width, mon.Height)
+					payload.Status = "stale_target"
+					payload.Reason = fmt.Sprintf("step %d stale_target: %s", i, staleReason)
+					payload.Hint = "Target area changed since mark_id was captured. Inspect nearby_targets or screenshot before retrying."
+					payload.NearbyTargets = s.detectNearbyTargets(actCtx, checkFrame, px-mon.X, py-mon.Y, mon, curWin, encW, encH)
+					lastStepFrame = checkFrame
+					results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "stale_target", Reason: staleReason})
+					goto finalize
+				}
+			}
+		}
+
+		if act.Type == action.ActWaitForChange {
+			stepFrame := preFrame
+			if i > 0 {
+				if f, ferr := s.deps.Env.CapturePrimary(); ferr == nil {
+					stepFrame = f
+				}
+				if w, werr := s.deps.Env.ActiveWindow(); werr == nil {
+					curWin = w
+				}
+			}
+			changed, takeoverReason, lastFrame, lastWin, elapsedMs, err := s.executeWaitForChange(actCtx, stepFrame, act, mon, curWin, botCursor)
+			if err != nil {
+				if halted, reason := s.IsHalted(); halted || errors.Is(context.Cause(actCtx), runtime.ErrEmergencyStop) {
+					payload.Status = "halted"
+					payload.Reason = fmt.Sprintf("EMERGENCY STOP TRIGGERED at step %d (%s). Stop all actions and report to the user.", i, reason)
+					results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "halted", Reason: reason})
+					break
+				}
+				return nil, nil, fmt.Errorf("execute sequence step %d (wait_for_change): %w", i, err)
+			}
+			curWin = lastWin
+			lastStepFrame = lastFrame
+			if takeoverReason != "" {
+				payload.Status = "user_takeover"
+				payload.Outcome = "takeover"
+				payload.Reason = fmt.Sprintf("step %d aborted: %s", i, takeoverReason)
+				payload.Hint = "Human user took over the mouse. Pause and re-observe before continuing."
+				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "user_takeover", Reason: takeoverReason})
+				goto finalize
+			}
+			if !changed {
+				payload.Status = "unchanged"
+				payload.Outcome = "timeout"
+				payload.Reason = fmt.Sprintf("step %d timed out waiting for UI change after %d ms", i, elapsedMs)
+				payload.Hint = "Screen did not change before timeout. Inspect the screenshot."
+				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "unchanged", Reason: payload.Reason})
+				goto finalize
+			}
+			hasExecuted = true
+			lastExecuted = act
+			payload.CompletedSteps++
+			results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: "ok"})
+			continue
 		}
 
 		if act.Type == action.ActWaitForText {
@@ -1435,9 +1615,27 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 			continue
 		}
 
+		// Gate semantic action keywords (e.g. destructive click_text/click_near labels) before resolving/clicking.
+		if act.Type == action.ActClickText || act.Type == action.ActClickNear {
+			semGate := s.deps.Safety.Evaluate(act)
+			if semGate.Verdict == runtime.VerdictBlock || (semGate.Verdict == runtime.VerdictConfirm && (s.cfg.AutoDenyHigh || !in.Steps[i].ConfirmDangerZone)) {
+				stName := "needs_confirmation"
+				hintMsg := "High-risk semantic target requires human confirmation before retrying with confirm_danger_zone=true."
+				if semGate.Verdict == runtime.VerdictBlock || s.cfg.AutoDenyHigh {
+					stName = "blocked"
+					hintMsg = "High-risk action blocked by server policy."
+				}
+				payload.Status = stName
+				payload.Reason = fmt.Sprintf("step %d %s: %s", i, stName, semGate.Reason)
+				payload.Hint = hintMsg
+				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: stName, Reason: semGate.Reason})
+				goto finalize
+			}
+		}
+
 		execAct := act
 		var stepOCR *ocrLocateInfo
-		if act.Type == action.ActClickText {
+		if act.Type == action.ActClickText || act.Type == action.ActClickNear {
 			stepFrame := preFrame
 			if i > 0 {
 				if f, ferr := s.deps.Env.CapturePrimary(); ferr == nil {
@@ -1447,9 +1645,22 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 					curWin = w
 				}
 			}
-			resolved, ocrInfo, locStatus, locReason, locHint, err := s.resolveClickText(actCtx, stepFrame, act, mon, curWin, encW, encH)
-			if err != nil {
-				return nil, nil, fmt.Errorf("execute sequence step %d (click_text): %w", i, err)
+			var (
+				resolved  action.Action
+				ocrInfo   *ocrLocateInfo
+				nearCands []uiMarkEntry
+				locStatus string
+				locReason string
+				locHint   string
+				locErr    error
+			)
+			if act.Type == action.ActClickNear {
+				resolved, ocrInfo, nearCands, locStatus, locReason, locHint, locErr = s.resolveClickNear(actCtx, stepFrame, act, mon, curWin, encW, encH)
+			} else {
+				resolved, ocrInfo, locStatus, locReason, locHint, locErr = s.resolveClickText(actCtx, stepFrame, act, mon, curWin, encW, encH)
+			}
+			if locErr != nil {
+				return nil, nil, fmt.Errorf("execute sequence step %d (%s): %w", i, act.Type, locErr)
 			}
 			stepOCR = ocrInfo
 			lastStepFrame = stepFrame
@@ -1457,6 +1668,7 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 				payload.Status = locStatus
 				payload.Reason = fmt.Sprintf("step %d %s: %s", i, locStatus, locReason)
 				payload.Hint = locHint
+				payload.NearbyTargets = nearCands
 				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: locStatus, Reason: locReason, OCR: ocrInfo})
 				goto finalize
 			}
@@ -1495,6 +1707,17 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 			}
 		}
 
+		// Capture pre-step frame if caller requested per-step expect_change verification.
+		var stepBeforeFrame *image.RGBA
+		stepBeforeWin := curWin
+		if in.Steps[i].ExpectChange {
+			if i == 0 {
+				stepBeforeFrame = preFrame
+			} else if f, ferr := s.deps.Env.CapturePrimary(); ferr == nil {
+				stepBeforeFrame = f
+			}
+		}
+
 		if err := s.executeAction(actCtx, execAct, mon, curWin); err != nil {
 			if halted, reason := s.IsHalted(); halted || errors.Is(context.Cause(actCtx), runtime.ErrEmergencyStop) {
 				payload.Status = "halted"
@@ -1505,6 +1728,13 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 			return nil, nil, fmt.Errorf("execute sequence step %d (%s): %w", i, execAct.Type, err)
 		}
 
+		if execAct.Type == action.ActActivate {
+			botCursor = nil
+		} else if postX, postY, cerr := s.deps.Env.CursorPos(); cerr == nil {
+			pt := image.Pt(postX, postY)
+			botCursor = &pt
+		}
+
 		hasExecuted = true
 		lastExecuted = execAct
 		payload.CompletedSteps++
@@ -1512,6 +1742,32 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 		if execAct.Type == action.ActActivate {
 			if w, err := s.deps.Env.ActiveWindow(); err == nil {
 				curWin = w
+			}
+		}
+
+		if in.Steps[i].ExpectChange && stepBeforeFrame != nil {
+			checkTimeout := 600
+			checkAct := action.Action{Type: action.ActWaitForChange, TimeoutMs: &checkTimeout}
+			changed, takeoverReason, afterFrame, afterWin, _, _ := s.executeWaitForChange(actCtx, stepBeforeFrame, checkAct, mon, stepBeforeWin, botCursor)
+			curWin = afterWin
+			lastStepFrame = afterFrame
+			if takeoverReason != "" {
+				payload.Status = "user_takeover"
+				payload.Outcome = "takeover"
+				payload.Reason = fmt.Sprintf("step %d aborted: %s", i, takeoverReason)
+				payload.Hint = "Human user took over the mouse. Pause and re-observe before continuing."
+				goto finalize
+			}
+			if !changed {
+				payload.Status = "unchanged"
+				payload.Outcome = "unchanged"
+				payload.Reason = fmt.Sprintf("step %d (%s) had expect_change=true but produced no visible UI change", i, act.Signature())
+				payload.Hint = "Sequence aborted before running remaining steps. Inspect nearby_targets and retry with mark_id."
+				if execAct.X != nil && execAct.Y != nil && afterFrame != nil {
+					px, py := action.NormToScreen(*execAct.X, *execAct.Y, mon.X, mon.Y, mon.Width, mon.Height)
+					payload.NearbyTargets = s.detectNearbyTargets(actCtx, afterFrame, px-mon.X, py-mon.Y, mon, afterWin, encW, encH)
+				}
+				goto finalize
 			}
 		}
 
@@ -1546,9 +1802,13 @@ finalize:
 
 	var postFrame *image.RGBA
 	postWin := curWin
-	if payload.Status == "ok" && hasExecuted && lastExecuted.Type == action.ActWaitForText {
-		// Last step was a satisfied wait_for_text; skip redundant Waiter polling.
-		payload.Outcome = "matched"
+	if payload.Status == "ok" && hasExecuted && (lastExecuted.Type == action.ActWaitForText || lastExecuted.Type == action.ActWaitForChange) {
+		// Last step was a satisfied wait_for_text / wait_for_change; skip redundant Waiter polling.
+		if lastExecuted.Type == action.ActWaitForChange {
+			payload.Outcome = "changed"
+		} else {
+			payload.Outcome = "matched"
+		}
 		postFrame = lastStepFrame
 		if postFrame == nil {
 			postFrame, _ = s.deps.Env.CapturePrimary()
@@ -1557,6 +1817,13 @@ finalize:
 		s.consecutiveUnchanged = 0
 		s.lastUnchangedSig = ""
 		s.sameUnchangedCount = 0
+	} else if payload.Status != "ok" {
+		// Sequence aborted early (e.g. stale_target, unchanged expect_change, user_takeover, not_found, blocked).
+		postFrame = lastStepFrame
+		if postFrame == nil {
+			postFrame, _ = s.deps.Env.CapturePrimary()
+		}
+		postWin = curWin
 	} else if hasExecuted {
 		if lastExecuted.Type == action.ActWait {
 			payload.Outcome = "waited"

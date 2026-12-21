@@ -48,11 +48,12 @@ func (z DangerZone) Contains(x, y float64) bool {
 
 // SafetyConfig configures deterministic action gating and fail-safe parameters.
 type SafetyConfig struct {
-	BlockedCombos  []string
-	DangerZones    []DangerZone
-	FailSafeCorner int           // Pixels from primary monitor top-left (default 5)
-	ConfirmTimeout time.Duration // Default 30s
-	AutoDenyHigh   bool          // If true, block confirmable actions without prompting
+	BlockedCombos       []string
+	DangerZones         []DangerZone
+	ConfirmTextKeywords []string      // High-risk semantic targets requiring confirmation in click_text/click_near
+	FailSafeCorner      int           // Pixels from primary monitor top-left (default 5)
+	ConfirmTimeout      time.Duration // Default 30s
+	AutoDenyHigh        bool          // If true, block confirmable actions without prompting
 }
 
 // DefaultSafetyConfig returns conservative defaults for an Xfce desktop.
@@ -68,6 +69,22 @@ func DefaultSafetyConfig() SafetyConfig {
 		DangerZones: []DangerZone{
 			// Typical top panel / window close corner in Xfce.
 			{Name: "top_system_panel", MinX: 0.0, MinY: 0.0, MaxX: 1.0, MaxY: 0.032},
+		},
+		ConfirmTextKeywords: []string{
+			"彻底删除",
+			"永久删除",
+			"确认删除",
+			"删除账号",
+			"注销账号",
+			"注销账户",
+			"清空全部",
+			"确认支付",
+			"立即付款",
+			"确认转账",
+			"delete account",
+			"permanently delete",
+			"format disk",
+			"factory reset",
 		},
 		FailSafeCorner: 5,
 		ConfirmTimeout: 30 * time.Second,
@@ -176,6 +193,26 @@ func (g *SafetyGate) Evaluate(act action.Action) GateDecision {
 						Reason:  fmt.Sprintf("drag intersects danger zone %q", z.Name),
 					}
 				}
+			}
+		}
+		return GateDecision{Verdict: VerdictAllow}
+
+	case action.ActClickText, action.ActClickNear:
+		label := ""
+		if act.Type == action.ActClickText && act.Text != nil {
+			label = *act.Text
+		} else if act.Type == action.ActClickNear && act.Anchor != nil {
+			label = *act.Anchor
+		}
+		lower := strings.ToLower(strings.TrimSpace(label))
+		for _, kw := range g.cfg.ConfirmTextKeywords {
+			kwNorm := strings.ToLower(strings.TrimSpace(kw))
+			if kwNorm != "" && strings.Contains(lower, kwNorm) {
+				reason := fmt.Sprintf("semantic target %q matches high-risk keyword %q", label, kw)
+				if g.cfg.AutoDenyHigh {
+					return GateDecision{Verdict: VerdictBlock, Reason: reason}
+				}
+				return GateDecision{Verdict: VerdictConfirm, Reason: reason}
 			}
 		}
 		return GateDecision{Verdict: VerdictAllow}

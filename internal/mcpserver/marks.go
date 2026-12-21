@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"fmt"
 	"image"
 	"math"
 	"sort"
@@ -11,7 +12,7 @@ import (
 	"golang.org/x/image/draw"
 )
 
-// uiMarkEntry describes one clickable/inspectable target (from AT-SPI2, OCR, or visual icon detection)
+// uiMarkEntry describes one clickable/inspectable target (from AT-SPI2, OCR, OmniParser, or visual detection)
 // projected into coord_scale with a short integer ID for direct mark_id clicking.
 type uiMarkEntry struct {
 	ID      int              `json:"id"`
@@ -25,10 +26,16 @@ type uiMarkEntry struct {
 	Box     windowBoundsMeta `json:"box"`
 }
 
+const patchGridSize = 16
+
 type cachedMark struct {
-	entry uiMarkEntry
-	nx    float64
-	ny    float64
+	entry     uiMarkEntry
+	nx        float64
+	ny        float64
+	windowID  uint32
+	hasPatch  bool
+	patchRect image.Rectangle
+	patch     [patchGridSize * patchGridSize * 3]uint8
 }
 
 type rawMark struct {
@@ -42,8 +49,86 @@ type rawMark struct {
 	cropBox image.Rectangle
 }
 
-// buildRegionMarks fuses AT-SPI2 interactive controls, native-resolution OCR items, and pure-Go
-// visual icon/switch detections inside cropRect (in primary-monitor frame pixel coordinates).
+// capturePatchFingerprint captures a 16x16 RGB fingerprint of a 32x32 pixel area centered at (cx, cy)
+// in frame coordinates for <1ms stale-target detection before clicking mark_id.
+func capturePatchFingerprint(frame *image.RGBA, cx, cy int) ([patchGridSize * patchGridSize * 3]uint8, image.Rectangle, bool) {
+	var out [patchGridSize * patchGridSize * 3]uint8
+	if frame == nil {
+		return out, image.Rectangle{}, false
+	}
+	b := frame.Bounds()
+	const half = 16
+	r := image.Rect(cx-half, cy-half, cx+half, cy+half).Intersect(b)
+	if r.Dx() < 8 || r.Dy() < 8 {
+		return out, image.Rectangle{}, false
+	}
+	return samplePatchRect(frame, r), r, true
+}
+
+func samplePatchRect(frame *image.RGBA, r image.Rectangle) [patchGridSize * patchGridSize * 3]uint8 {
+	var out [patchGridSize * patchGridSize * 3]uint8
+	b := frame.Bounds()
+	r = r.Intersect(b)
+	if r.Empty() {
+		return out
+	}
+	w, h := r.Dx(), r.Dy()
+	idx := 0
+	for gy := 0; gy < patchGridSize; gy++ {
+		sy := r.Min.Y + (gy*h)/patchGridSize
+		if sy >= r.Max.Y {
+			sy = r.Max.Y - 1
+		}
+		row := (sy - frame.Rect.Min.Y) * frame.Stride
+		for gx := 0; gx < patchGridSize; gx++ {
+			sx := r.Min.X + (gx*w)/patchGridSize
+			if sx >= r.Max.X {
+				sx = r.Max.X - 1
+			}
+			off := row + (sx-frame.Rect.Min.X)*4
+			out[idx+0] = frame.Pix[off+0]
+			out[idx+1] = frame.Pix[off+1]
+			out[idx+2] = frame.Pix[off+2]
+			idx += 3
+		}
+	}
+	return out
+}
+
+// isMarkStale verifies whether the active window switched or the local pixel patch around cm
+// changed significantly since cm was created (ignoring unrelated clock ticks/cursor blinks).
+func isMarkStale(frame *image.RGBA, win x11.WindowInfo, cm cachedMark) (bool, string) {
+	if cm.windowID != 0 && win.ID != 0 && win.ID != cm.windowID {
+		return true, fmt.Sprintf("active window changed (0x%x -> 0x%x) since mark_id %d was captured", cm.windowID, win.ID, cm.entry.ID)
+	}
+	if !cm.hasPatch || frame == nil {
+		return false, ""
+	}
+	if !cm.patchRect.In(frame.Bounds()) {
+		return false, ""
+	}
+	cur := samplePatchRect(frame, cm.patchRect)
+	const (
+		totalPixels = patchGridSize * patchGridSize
+		deltaThresh = 20
+	)
+	changed := 0
+	for i := 0; i < len(cur); i += 3 {
+		if absInt(int(cur[i+0])-int(cm.patch[i+0])) >= deltaThresh ||
+			absInt(int(cur[i+1])-int(cm.patch[i+1])) >= deltaThresh ||
+			absInt(int(cur[i+2])-int(cm.patch[i+2])) >= deltaThresh {
+			changed++
+		}
+	}
+	ratio := float64(changed) / float64(totalPixels)
+	if ratio > 0.22 {
+		return true, fmt.Sprintf("target region for mark_id %d changed (local diff=%.2f) since capture; UI may have scrolled or a popup appeared", cm.entry.ID, ratio)
+	}
+	return false, ""
+}
+
+// buildRegionMarks fuses AT-SPI2 interactive controls, native-resolution OCR items, and UI icon/control
+// detections (OmniParser ONNX when loaded, otherwise pure-Go visual detector) inside cropRect.
 // If focusPt is non-nil (in crop-relative coords), marks are ranked nearest-first; otherwise reading order.
 func (s *Server) buildRegionMarks(
 	ctx context.Context,
@@ -95,7 +180,6 @@ func (s *Server) buildRegionMarks(
 				if cb.Dx() < 6 || cb.Dy() < 6 {
 					continue
 				}
-				// Skip giant container frames that cover most of the crop.
 				if cb.Dx()*cb.Dy() > (sub.Bounds().Dx()*sub.Bounds().Dy()*3)/5 {
 					continue
 				}
@@ -129,7 +213,6 @@ func (s *Server) buildRegionMarks(
 			if cb.Dx() < 4 || cb.Dy() < 4 {
 				continue
 			}
-			// If an AT-SPI2 mark already covers this exact box, enrich its empty label rather than duplicating.
 			if idx := findOverlappingRawMark(combined, cb, 0.50); idx >= 0 {
 				if combined[idx].text == "" {
 					combined[idx].text = it.Text
@@ -146,20 +229,40 @@ func (s *Server) buildRegionMarks(
 		}
 	}
 
-	// Source 3: Pure-Go visual detector for unlabeled icon buttons, toggle switches, checkboxes.
-	visuals := x11.DetectVisualControls(sub, excludeBoxes, maxMarks)
-	for _, vc := range visuals {
-		combined = append(combined, rawMark{
-			kind:    vc.Kind,
-			cropBox: vc.Box,
-		})
+	// Source 3: UI icon/control detector — prefer embedded OmniParser ONNX when loaded,
+	// falling back cleanly to the pure-Go visual control detector.
+	if s.deps.UIDet != nil {
+		if detRes, err := s.deps.UIDet.Detect(ctx, sub); err == nil {
+			for _, det := range detRes.Detections {
+				cb := det.Box.Intersect(sub.Bounds())
+				if cb.Dx() < 8 || cb.Dy() < 8 {
+					continue
+				}
+				if overlapsAnyRect(cb, excludeBoxes, 0.40) {
+					continue
+				}
+				combined = append(combined, rawMark{
+					kind:    det.Kind,
+					cropBox: cb,
+				})
+				excludeBoxes = append(excludeBoxes, cb)
+			}
+		}
+	} else {
+		visuals := x11.DetectVisualControls(sub, excludeBoxes, maxMarks)
+		for _, vc := range visuals {
+			combined = append(combined, rawMark{
+				kind:    vc.Kind,
+				cropBox: vc.Box,
+			})
+		}
 	}
 
 	if len(combined) == 0 {
 		return nil, nil, nil
 	}
 
-	// Order marks: nearest to focusPt for unchanged click recovery, or reading order for zoom.
+	// Order marks: nearest to focusPt for unchanged click recovery, or reading order for zoom/full-screen.
 	if focusPt != nil {
 		sort.SliceStable(combined, func(i, j int) bool {
 			ci := boxCenter(combined[i].cropBox)
@@ -169,7 +272,6 @@ func (s *Server) buildRegionMarks(
 			return di < dj
 		})
 	} else {
-		// Prioritize a11y/text/visuals near center if exceeding maxMarks, then sort top-to-bottom left-to-right.
 		if len(combined) > maxMarks {
 			cx, cy := float64(sub.Bounds().Dx())/2.0, float64(sub.Bounds().Dy())/2.0
 			sort.SliceStable(combined, func(i, j int) bool {
@@ -208,6 +310,8 @@ func (s *Server) buildRegionMarks(
 	for i, rm := range combined {
 		id := i + 1
 		c := boxCenter(rm.cropBox)
+		frameX := b.Min.X + offX + c.X
+		frameY := b.Min.Y + offY + c.Y
 		absX := mon.X + offX + c.X
 		absY := mon.Y + offY + c.Y
 		wb := &x11.WindowBounds{
@@ -234,10 +338,9 @@ func (s *Server) buildRegionMarks(
 			Box:     boxMeta,
 		}
 
-		nx := float64(offX+c.X) / fw
-		ny := float64(offY+c.Y) / fh
-		nx = max(0.0, min(1.0, nx))
-		ny = max(0.0, min(1.0, ny))
+		nx := max(0.0, min(1.0, float64(offX+c.X)/fw))
+		ny := max(0.0, min(1.0, float64(offY+c.Y)/fh))
+		patch, patchRect, hasPatch := capturePatchFingerprint(frame, frameX, frameY)
 
 		entries = append(entries, entry)
 		overlays = append(overlays, x11.OverlayMark{
@@ -246,9 +349,13 @@ func (s *Server) buildRegionMarks(
 			Box:  rm.cropBox,
 		})
 		cache[id] = cachedMark{
-			entry: entry,
-			nx:    nx,
-			ny:    ny,
+			entry:     entry,
+			nx:        nx,
+			ny:        ny,
+			windowID:  win.ID,
+			hasPatch:  hasPatch,
+			patchRect: patchRect,
+			patch:     patch,
 		}
 	}
 
@@ -259,6 +366,7 @@ func (s *Server) buildRegionMarks(
 // (including checked/value states) cached in lastMarks for direct mark_id clicking.
 func (s *Server) buildWindowUIElements(
 	ctx context.Context,
+	frame *image.RGBA,
 	mon x11.Monitor,
 	win x11.WindowInfo,
 	encW, encH int,
@@ -306,14 +414,30 @@ func (s *Server) buildWindowUIElements(
 		}
 		nx := max(0.0, min(1.0, float64(cx-mon.X)/fw))
 		ny := max(0.0, min(1.0, float64(cy-mon.Y)/fh))
+		var (
+			patch     [patchGridSize * patchGridSize * 3]uint8
+			patchRect image.Rectangle
+			hasPatch  bool
+		)
+		if frame != nil {
+			patch, patchRect, hasPatch = capturePatchFingerprint(frame, frame.Bounds().Min.X+(cx-mon.X), frame.Bounds().Min.Y+(cy-mon.Y))
+		}
 		entries = append(entries, entry)
-		cache[id] = cachedMark{entry: entry, nx: nx, ny: ny}
+		cache[id] = cachedMark{
+			entry:     entry,
+			nx:        nx,
+			ny:        ny,
+			windowID:  win.ID,
+			hasPatch:  hasPatch,
+			patchRect: patchRect,
+			patch:     patch,
+		}
 	}
 	return entries, cache, nil
 }
 
 // detectNearbyTargets scans a 260x180 px patch around a missed click pixel and returns the
-// nearest clickable targets (AT-SPI2 + OCR + visual icons) without performing blind clicks.
+// nearest clickable targets (AT-SPI2 + OCR + UI detector) without performing blind clicks.
 func (s *Server) detectNearbyTargets(
 	ctx context.Context,
 	frame *image.RGBA,
@@ -364,6 +488,27 @@ func scaleOverlayMarks(marks []x11.OverlayMark, srcW, srcH, dstW, dstH int) []x1
 		}
 	}
 	return out
+}
+
+func overlapsAnyRect(r image.Rectangle, list []image.Rectangle, minRatio float64) bool {
+	areaR := r.Dx() * r.Dy()
+	if areaR <= 0 {
+		return true
+	}
+	for _, o := range list {
+		if o.Empty() {
+			continue
+		}
+		inter := r.Intersect(o)
+		if inter.Empty() {
+			continue
+		}
+		denom := min(areaR, o.Dx()*o.Dy())
+		if denom > 0 && float64(inter.Dx()*inter.Dy())/float64(denom) >= minRatio {
+			return true
+		}
+	}
+	return false
 }
 
 func findOverlappingRawMark(list []rawMark, r image.Rectangle, minRatio float64) int {

@@ -21,11 +21,13 @@ const (
 	ActKey         ActionType = "key"
 	ActType        ActionType = "type"
 	ActWait        ActionType = "wait"
-	ActActivate    ActionType = "activate"
-	ActClickText   ActionType = "click_text"
-	ActWaitForText ActionType = "wait_for_text"
-	ActDone        ActionType = "done"
-	ActFail        ActionType = "fail"
+	ActActivate      ActionType = "activate"
+	ActClickText     ActionType = "click_text"
+	ActClickNear     ActionType = "click_near"
+	ActWaitForText   ActionType = "wait_for_text"
+	ActWaitForChange ActionType = "wait_for_change"
+	ActDone          ActionType = "done"
+	ActFail          ActionType = "fail"
 )
 
 const (
@@ -58,6 +60,10 @@ type Action struct {
 	DurationMs *int       `json:"duration_ms,omitempty"`
 	WindowID   *uint32    `json:"window_id,omitempty"`
 	App        *string    `json:"app,omitempty"`
+	Anchor     *string    `json:"anchor,omitempty"`
+	Direction  string     `json:"direction,omitempty"`
+	Kind       string     `json:"kind,omitempty"`
+	Index      *int       `json:"index,omitempty"`
 	MatchMode  string     `json:"match_mode,omitempty"`
 	Scope      string     `json:"scope,omitempty"`
 	Region     string     `json:"region,omitempty"`
@@ -107,7 +113,7 @@ func NormalizeAndValidate(act Action, scale CoordScale, imgW, imgH int) (Action,
 		d := DefaultWaitMs
 		act.DurationMs = &d
 	}
-	if act.Type == ActWaitForText && act.TimeoutMs == nil {
+	if (act.Type == ActWaitForText || act.Type == ActWaitForChange) && act.TimeoutMs == nil {
 		d := DefaultWaitForTextMs
 		act.TimeoutMs = &d
 	}
@@ -339,6 +345,74 @@ func (a *Action) Validate() error {
 		}
 		return nil
 
+	case ActClickNear:
+		// Forgiving alias: accept text as anchor if anchor is omitted.
+		if (a.Anchor == nil || strings.TrimSpace(*a.Anchor) == "") && a.Text != nil && strings.TrimSpace(*a.Text) != "" {
+			cp := strings.TrimSpace(*a.Text)
+			a.Anchor = &cp
+		}
+		if a.Anchor == nil || strings.TrimSpace(*a.Anchor) == "" {
+			return fmt.Errorf("click_near requires non-empty anchor")
+		}
+		a.Direction = strings.ToLower(strings.TrimSpace(a.Direction))
+		if a.Direction == "" {
+			a.Direction = "right"
+		}
+		switch a.Direction {
+		case "right", "left", "below", "above":
+		default:
+			return fmt.Errorf("click_near invalid direction %q (want right, left, below, or above)", a.Direction)
+		}
+		a.Kind = strings.ToLower(strings.TrimSpace(a.Kind))
+		if a.Kind == "" {
+			a.Kind = "any"
+		}
+		switch a.Kind {
+		case "any", "icon", "control", "a11y", "input":
+		default:
+			return fmt.Errorf("click_near invalid kind %q (want any, icon, control, a11y, or input)", a.Kind)
+		}
+		if a.Index != nil && *a.Index < 0 {
+			return fmt.Errorf("click_near index must be >= 0, got %d", *a.Index)
+		}
+		if a.MatchMode != "" {
+			a.MatchMode = strings.ToLower(strings.TrimSpace(a.MatchMode))
+			if a.MatchMode != "exact" && a.MatchMode != "contains" {
+				return fmt.Errorf("click_near invalid match_mode %q (want exact or contains)", a.MatchMode)
+			}
+		}
+		if a.Scope != "" {
+			a.Scope = strings.ToLower(strings.TrimSpace(a.Scope))
+			if a.Scope != "window" && a.Scope != "screen" {
+				return fmt.Errorf("click_near invalid scope %q (want window or screen)", a.Scope)
+			}
+		}
+		if a.Region != "" {
+			a.Region = strings.ToLower(strings.TrimSpace(a.Region))
+			switch a.Region {
+			case "top", "bottom", "left", "right", "center":
+			default:
+				return fmt.Errorf("click_near invalid region %q", a.Region)
+			}
+		}
+		if a.Button != "" {
+			a.Button = strings.ToLower(strings.TrimSpace(a.Button))
+			if a.Button != "left" && a.Button != "double" && a.Button != "right" {
+				return fmt.Errorf("click_near invalid button %q (want left, double, or right)", a.Button)
+			}
+		}
+		return nil
+
+	case ActWaitForChange:
+		if a.TimeoutMs == nil {
+			d := DefaultWaitForTextMs
+			a.TimeoutMs = &d
+		}
+		if *a.TimeoutMs <= 0 || *a.TimeoutMs > MaxWaitForTextMs {
+			return fmt.Errorf("wait_for_change timeout_ms must be in (0, %d], got %d", MaxWaitForTextMs, *a.TimeoutMs)
+		}
+		return nil
+
 	case ActDone, ActFail:
 		return nil
 
@@ -387,6 +461,9 @@ func (a Action) Signature() string {
 	}
 	if a.Key != nil {
 		fmt.Fprintf(&b, ":%s", *a.Key)
+	}
+	if a.Anchor != nil {
+		fmt.Fprintf(&b, ":anchor=%q:%s", *a.Anchor, a.Direction)
 	}
 	if a.Text != nil {
 		fmt.Fprintf(&b, ":%q", *a.Text)

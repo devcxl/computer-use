@@ -9,7 +9,7 @@ import (
 	"image"
 	"image/draw"
 	_ "image/jpeg"
-	_ "image/png"
+	"image/png"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -24,7 +24,9 @@ import (
 	"computer-use/internal/input"
 	"computer-use/internal/mcpserver"
 	"computer-use/internal/ocr"
+	"computer-use/internal/ort"
 	"computer-use/internal/runtime"
+	"computer-use/internal/uidet"
 	"computer-use/internal/vision"
 	"computer-use/internal/x11"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -50,6 +52,8 @@ func main() {
 		err = cmdOCRInit(os.Args[2:])
 	case "ocr-probe":
 		err = cmdOCRProbe(os.Args[2:])
+	case "ui-probe":
+		err = cmdUIProbe(os.Args[2:])
 	case "a11y-probe":
 		err = cmdA11yProbe(os.Args[2:])
 	case "-h", "--help", "help":
@@ -75,8 +79,9 @@ Usage:
   computer-use smoke [flags]         M1 end-to-end smoke test (terminal + ASCII/Chinese + verify + logs)
   computer-use run [flags] <task>    Run cloud VLM desktop automation loop
   computer-use mcp [flags]           Run stdio MCP server for external agents (auto-loads embedded OCR if initialized)
-  computer-use ocr-init [flags]      Download embedded PP-OCRv4 ONNX models (~15 MB) to local cache
-  computer-use ocr-probe [flags] <img> Test embedded OCR on an image file (prints CUDA/CPU mode, latency, text)
+  computer-use ocr-init [flags]      Download embedded PP-OCRv4 + OmniParser icon_detect ONNX models
+  computer-use ocr-probe [flags] <img> Test embedded OCR on an image file (CUDA/CPU mode, latency, text)
+  computer-use ui-probe [flags] <img>  Test embedded OmniParser icon/control ONNX detector on an image
   computer-use a11y-probe [flags]    Inspect AT-SPI2 accessibility status and active window UI controls
 
 Environment variables (for run):
@@ -417,11 +422,14 @@ func cmdMCP(args []string) error {
 	jpegQuality := fs.Int("jpeg-quality", 68, "JPEG quality 1-100")
 	imageMode := fs.String("image-mode", mcpserver.ImageModeInline, "inline (MCP ImageContent) | file (temp file path)")
 	grid := fs.Bool("grid", false, "overlay coordinate reference grid on screenshots by default")
+	autoMarks := fs.Bool("auto-marks", false, "overlay Set-of-Mark badges on uncropped full-screen desktop_state by default")
+	takeoverThresh := fs.Int("takeover-thresh", 40, "unexpected pointer movement in pixels that pauses a running sequence as user_takeover (0 to disable)")
 	preserveClipboard := fs.Bool("preserve-clipboard", false, "backup and restore clipboard on type action (adds ~250ms per type)")
-	ocrModelDir := fs.String("ocr-model-dir", envOr("CU_OCR_MODEL_DIR", ocr.DefaultModelDir()), "embedded PP-OCRv4 model directory (auto-loaded when ready)")
-	ocrCUDA := fs.Bool("ocr-cuda", true, "use CUDA GPU acceleration for embedded OCR (falls back to CPU automatically)")
+	ocrModelDir := fs.String("ocr-model-dir", envOr("CU_OCR_MODEL_DIR", ocr.DefaultModelDir()), "embedded ONNX model directory (PP-OCRv4 + icon_detect, auto-loaded when ready)")
+	ocrCUDA := fs.Bool("ocr-cuda", true, "use CUDA GPU acceleration for embedded ONNX models (falls back to CPU automatically)")
 	ocrURL := fs.String("ocr-url", envOr("CU_OCR_URL", ""), "optional external HTTP OCR endpoint override")
 	noOCR := fs.Bool("no-ocr", false, "disable OCR even when embedded models are installed")
+	noUIDet := fs.Bool("no-ui-det", false, "disable embedded OmniParser UI icon detector even when icon_detect.onnx is installed")
 	ocrMinScore := fs.Float64("ocr-min-score", 0.65, "minimum OCR confidence threshold [0..1]")
 	noA11y := fs.Bool("no-a11y", false, "disable Linux AT-SPI2 accessibility tree queries")
 	enableA11y := fs.Bool("enable-a11y", false, "set org.a11y.Status.IsEnabled=true on startup so Chromium/Electron expose DOM accessibility trees")
@@ -502,21 +510,43 @@ func cmdMCP(args []string) error {
 		}
 	}
 
+	var uiDetector uidet.Detector
+	if !*noUIDet && ort.Supported() && ocr.UIDetReady(*ocrModelDir) {
+		uCfg := uidet.DefaultConfig()
+		uCfg.ModelPath = filepath.Join(*ocrModelDir, ocr.ModelUIDetFile)
+		uCfg.UseCUDA = *ocrCUDA
+		det, err := uidet.NewONNXDetector(uCfg)
+		if err != nil {
+			logger.Warn("failed to load embedded OmniParser UI detector; falling back to pure-Go visual detector", "err", err)
+		} else {
+			defer det.Close()
+			uiDetector = det
+		}
+	}
+
+	effTakeover := *takeoverThresh
+	if effTakeover == 0 {
+		effTakeover = -1 // explicit disable
+	}
+
 	srv, err := mcpserver.New(mcpserver.Config{
-		CoordScale:   action.CoordScale(*coordScale),
-		MaxImageDim:  *maxDim,
-		ImageFormat:  *imgFormat,
-		JPEGQuality:  *jpegQuality,
-		ImageMode:    *imageMode,
-		GridOverlay:  *grid,
-		AutoDenyHigh: *autoDenyHigh,
-		LogDir:       *logDir,
+		CoordScale:     action.CoordScale(*coordScale),
+		MaxImageDim:    *maxDim,
+		ImageFormat:    *imgFormat,
+		JPEGQuality:    *jpegQuality,
+		ImageMode:      *imageMode,
+		GridOverlay:    *grid,
+		AutoMarks:      *autoMarks,
+		TakeoverThresh: effTakeover,
+		AutoDenyHigh:   *autoDenyHigh,
+		LogDir:         *logDir,
 	}, mcpserver.Dependencies{
 		Env:       conn,
 		Backend:   backend,
 		Text:      textInj,
 		Clipboard: clip,
 		OCR:       ocrClient,
+		UIDet:     uiDetector,
 		A11y:      a11yProv,
 		Safety:    runtime.NewSafetyGate(safetyCfg, nil, nil),
 		Waiter:    runtime.NewWaiter(runtime.DefaultWaitConfig()),
@@ -550,6 +580,7 @@ func cmdMCP(args []string) error {
 		"image_mode", *imageMode,
 		"ocr_enabled", ocrClient != nil,
 		"ocr_mode", ocrMode,
+		"ui_det_enabled", uiDetector != nil,
 		"a11y_enabled", a11yProv != nil,
 		"hotkey", *hotkey,
 	)
@@ -559,8 +590,9 @@ func cmdMCP(args []string) error {
 
 func cmdOCRInit(args []string) error {
 	fs := flag.NewFlagSet("ocr-init", flag.ExitOnError)
-	dir := fs.String("dir", envOr("CU_OCR_MODEL_DIR", ocr.DefaultModelDir()), "target directory for PP-OCRv4 ONNX models")
+	dir := fs.String("dir", envOr("CU_OCR_MODEL_DIR", ocr.DefaultModelDir()), "target directory for PP-OCRv4 and OmniParser ONNX models")
 	force := fs.Bool("force", false, "re-download models even if already present")
+	skipUI := fs.Bool("skip-ui", false, "skip downloading OmniParser icon_detect.onnx")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -569,10 +601,88 @@ func cmdOCRInit(args []string) error {
 	defer stopSig()
 
 	fmt.Printf("Model directory: %s\n", *dir)
-	if err := ocr.DownloadModels(ctx, *dir, *force, os.Stdout); err != nil {
+	if err := ocr.DownloadModelsWithOptions(ctx, *dir, *force, !*skipUI, os.Stdout); err != nil {
 		return err
 	}
-	fmt.Println("Embedded PP-OCRv4 models are ready. 'computer-use mcp' will auto-enable OCR on next start.")
+	fmt.Println("Embedded ONNX models are ready. 'computer-use mcp' will auto-enable OCR and UI icon detection on next start.")
+	return nil
+}
+
+func cmdUIProbe(args []string) error {
+	fs := flag.NewFlagSet("ui-probe", flag.ExitOnError)
+	dir := fs.String("dir", envOr("CU_OCR_MODEL_DIR", ocr.DefaultModelDir()), "ONNX model directory")
+	useCUDA := fs.Bool("cuda", true, "try CUDA GPU acceleration first")
+	conf := fs.Float64("conf", 0.25, "confidence threshold [0..1]")
+	outPath := fs.String("out", "", "optional path to write PNG with numbered Set-of-Mark boxes")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: computer-use ui-probe [flags] <image-path>")
+	}
+	imgPath := fs.Arg(0)
+
+	if !ort.Supported() {
+		return fmt.Errorf("this binary was built without CGO; rebuild with CGO_ENABLED=1 to use embedded ONNX models")
+	}
+	if !ocr.UIDetReady(*dir) {
+		return fmt.Errorf("icon_detect.onnx not found in %q; run 'computer-use ocr-init' first", *dir)
+	}
+
+	f, err := os.Open(imgPath)
+	if err != nil {
+		return fmt.Errorf("open image: %w", err)
+	}
+	defer f.Close()
+	src, _, err := image.Decode(f)
+	if err != nil {
+		return fmt.Errorf("decode image %q: %w", imgPath, err)
+	}
+	rgba := imageToRGBA(src)
+
+	tLoad := time.Now()
+	cfg := uidet.DefaultConfig()
+	cfg.ModelPath = filepath.Join(*dir, ocr.ModelUIDetFile)
+	cfg.UseCUDA = *useCUDA
+	cfg.ConfThresh = float32(*conf)
+	cfg.DisableCache = true
+	det, err := uidet.NewONNXDetector(cfg)
+	if err != nil {
+		return err
+	}
+	defer det.Close()
+	loadMs := time.Since(tLoad).Milliseconds()
+
+	res, err := det.Detect(context.Background(), rgba)
+	if err != nil {
+		return err
+	}
+
+	backend := "CPU"
+	if det.UsingCUDA() {
+		backend = "CUDA"
+	}
+	fmt.Printf("Image   : %s (%dx%d)\n", imgPath, rgba.Bounds().Dx(), rgba.Bounds().Dy())
+	fmt.Printf("Backend : %s (load=%dms, infer=%dms, detections=%d)\n", backend, loadMs, res.ElapsedMs, len(res.Detections))
+	marks := make([]x11.OverlayMark, 0, len(res.Detections))
+	for i, d := range res.Detections {
+		fmt.Printf("[%02d] kind=%-7s score=%.3f box=(%d,%d %dx%d)\n",
+			i+1, d.Kind, d.Score, d.Box.Min.X, d.Box.Min.Y, d.Box.Dx(), d.Box.Dy())
+		marks = append(marks, x11.OverlayMark{ID: i + 1, Kind: d.Kind, Box: d.Box})
+	}
+	if *outPath != "" {
+		annotated := x11.DrawMarks(rgba, marks)
+		of, err := os.Create(*outPath)
+		if err != nil {
+			return err
+		}
+		err = png.Encode(of, annotated)
+		_ = of.Close()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Marked  : %s\n", *outPath)
+	}
 	return nil
 }
 
