@@ -11,10 +11,15 @@ import (
 	"golang.org/x/image/draw"
 )
 
-// CaptureMonitor grabs the specified monitor rectangle into an *image.RGBA.
+// CaptureMonitor grabs the specified monitor rectangle into an *image.RGBA,
+// using MIT-SHM shared memory when available and falling back cleanly to xproto.GetImage.
 func (c *Conn) CaptureMonitor(mon Monitor) (*image.RGBA, error) {
 	if mon.Width <= 0 || mon.Height <= 0 {
 		return nil, fmt.Errorf("invalid monitor bounds: %dx%d", mon.Width, mon.Height)
+	}
+
+	if img, err := c.captureMonitorSHM(mon); err == nil {
+		return img, nil
 	}
 
 	reply, err := xproto.GetImage(
@@ -38,16 +43,7 @@ func (c *Conn) CaptureMonitor(mon Monitor) (*image.RGBA, error) {
 		return nil, fmt.Errorf("unexpected GetImage byte length: got %d, want >= %d (depth=%d)", len(data), expected, reply.Depth)
 	}
 
-	// X11 ZPixmap on little-endian x86_64 24/32-bit screens is BGRX.
-	// Pre-slicing lets the compiler eliminate per-iteration bounds checks.
-	pix := img.Pix[:expected:expected]
-	src := data[:expected:expected]
-	for i := 0; i < expected; i += 4 {
-		pix[i+0] = src[i+2] // R
-		pix[i+1] = src[i+1] // G
-		pix[i+2] = src[i+0] // B
-		pix[i+3] = 0xff     // A
-	}
+	bgrxToRGBA(img.Pix[:expected:expected], data[:expected:expected])
 	return img, nil
 }
 

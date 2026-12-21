@@ -52,6 +52,7 @@ type Conn struct {
 	minKey  xproto.Keycode
 	maxKey  xproto.Keycode
 	shiftKC xproto.Keycode
+	shmCap  shmCapture
 }
 
 // Open connects to the X11 server (using DISPLAY if display is empty) and initializes
@@ -109,8 +110,9 @@ func Open(display string) (*Conn, error) {
 	return c, nil
 }
 
-// Close closes the underlying X11 connection.
+// Close releases MIT-SHM buffers and closes the underlying X11 connection.
 func (c *Conn) Close() error {
+	c.shmCap.close(c)
 	if c.X != nil {
 		c.X.Close()
 	}
