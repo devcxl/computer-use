@@ -19,17 +19,17 @@ type StepHistory struct {
 
 // DecisionRequest carries all context needed for the VLM to choose the next action.
 type DecisionRequest struct {
-	Task           string
-	Step           int
-	MaxSteps       int
-	History        []StepHistory
-	Hint           string
-	Window         x11.WindowInfo
-	Monitor        x11.Monitor
-	ImageBytes     []byte
-	ImageFormat    string // "jpeg" or "png"
-	ImageWidth     int
-	ImageHeight    int
+	Task        string
+	Step        int
+	MaxSteps    int
+	History     []StepHistory
+	Hint        string
+	Window      x11.WindowInfo
+	Monitor     x11.Monitor
+	ImageBytes  []byte
+	ImageFormat string // "jpeg" or "png"
+	ImageWidth  int
+	ImageHeight int
 }
 
 // Usage captures token consumption returned by the model API.
@@ -78,6 +78,9 @@ func (s *ScriptedClient) NextAction(ctx context.Context, req DecisionRequest) (D
 	}
 	act := s.Actions[s.idx]
 	s.idx++
+	if err := act.Normalize(); err != nil {
+		return DecisionResponse{}, fmt.Errorf("scripted action #%d invalid: %w", s.idx, err)
+	}
 	if err := act.Validate(); err != nil {
 		return DecisionResponse{}, fmt.Errorf("scripted action #%d invalid: %w", s.idx, err)
 	}

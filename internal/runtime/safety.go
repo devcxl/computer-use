@@ -142,6 +142,9 @@ func (g *SafetyGate) CheckFailSafe(cursorX, cursorY int, mon x11.Monitor) error 
 
 // Evaluate inspects a validated Action and returns allow / block / confirm.
 func (g *SafetyGate) Evaluate(act action.Action) GateDecision {
+	if err := act.Normalize(); err != nil {
+		return GateDecision{Verdict: VerdictBlock, Reason: err.Error()}
+	}
 	if err := act.Validate(); err != nil {
 		return GateDecision{Verdict: VerdictBlock, Reason: err.Error()}
 	}

@@ -13,14 +13,14 @@ import (
 type ActionType string
 
 const (
-	ActClick       ActionType = "click"
-	ActDoubleClick ActionType = "double_click"
-	ActRightClick  ActionType = "right_click"
-	ActDrag        ActionType = "drag"
-	ActScroll      ActionType = "scroll"
-	ActKey         ActionType = "key"
-	ActType        ActionType = "type"
-	ActWait        ActionType = "wait"
+	ActClick         ActionType = "click"
+	ActDoubleClick   ActionType = "double_click"
+	ActRightClick    ActionType = "right_click"
+	ActDrag          ActionType = "drag"
+	ActScroll        ActionType = "scroll"
+	ActKey           ActionType = "key"
+	ActType          ActionType = "type"
+	ActWait          ActionType = "wait"
 	ActActivate      ActionType = "activate"
 	ActClickText     ActionType = "click_text"
 	ActClickNear     ActionType = "click_near"
@@ -100,24 +100,9 @@ func NormalizeAndValidate(act Action, scale CoordScale, imgW, imgH int) (Action,
 	if err := act.normalizeCoords(scale, imgW, imgH); err != nil {
 		return Action{}, err
 	}
-
-	if act.Type == ActKey && act.Key != nil {
-		norm, err := input.NormalizeCombo(*act.Key)
-		if err != nil {
-			return Action{}, fmt.Errorf("normalize key %q: %w", *act.Key, err)
-		}
-		act.Key = &norm
+	if err := act.Normalize(); err != nil {
+		return Action{}, err
 	}
-
-	if act.Type == ActWait && act.DurationMs == nil {
-		d := DefaultWaitMs
-		act.DurationMs = &d
-	}
-	if (act.Type == ActWaitForText || act.Type == ActWaitForChange) && act.TimeoutMs == nil {
-		d := DefaultWaitForTextMs
-		act.TimeoutMs = &d
-	}
-
 	if err := act.Validate(); err != nil {
 		return Action{}, err
 	}
@@ -218,7 +203,70 @@ func (a *Action) normalizeCoords(scale CoordScale, imgW, imgH int) error {
 	return nil
 }
 
-// Validate checks semantic correctness of all required fields and coordinate bounds.
+// Normalize canonicalizes an Action in place: lowercases enum fields, fills
+// defaults, trims strings, and applies forgiving aliases. It never rejects an
+// action on semantic grounds; call Validate afterwards for that.
+func (a *Action) Normalize() error {
+	a.Type = ActionType(strings.ToLower(strings.TrimSpace(string(a.Type))))
+	switch a.Type {
+	case ActKey:
+		if a.Key != nil && strings.TrimSpace(*a.Key) != "" {
+			norm, err := input.NormalizeCombo(*a.Key)
+			if err != nil {
+				return fmt.Errorf("normalize key %q: %w", *a.Key, err)
+			}
+			a.Key = &norm
+		}
+	case ActWait:
+		if a.DurationMs == nil {
+			d := DefaultWaitMs
+			a.DurationMs = &d
+		}
+	case ActWaitForText, ActWaitForChange:
+		if a.TimeoutMs == nil {
+			d := DefaultWaitForTextMs
+			a.TimeoutMs = &d
+		}
+		if a.Type == ActWaitForText {
+			a.MatchMode = strings.ToLower(strings.TrimSpace(a.MatchMode))
+			a.Scope = strings.ToLower(strings.TrimSpace(a.Scope))
+			a.Region = strings.ToLower(strings.TrimSpace(a.Region))
+			a.Button = strings.ToLower(strings.TrimSpace(a.Button))
+		}
+	case ActActivate:
+		if a.App != nil {
+			trimmed := strings.TrimSpace(*a.App)
+			a.App = &trimmed
+		}
+	case ActClickText:
+		a.MatchMode = strings.ToLower(strings.TrimSpace(a.MatchMode))
+		a.Scope = strings.ToLower(strings.TrimSpace(a.Scope))
+		a.Region = strings.ToLower(strings.TrimSpace(a.Region))
+		a.Button = strings.ToLower(strings.TrimSpace(a.Button))
+	case ActClickNear:
+		// Forgiving alias: accept text as anchor if anchor is omitted.
+		if (a.Anchor == nil || strings.TrimSpace(*a.Anchor) == "") && a.Text != nil && strings.TrimSpace(*a.Text) != "" {
+			cp := strings.TrimSpace(*a.Text)
+			a.Anchor = &cp
+		}
+		a.Direction = strings.ToLower(strings.TrimSpace(a.Direction))
+		if a.Direction == "" {
+			a.Direction = "right"
+		}
+		a.Kind = strings.ToLower(strings.TrimSpace(a.Kind))
+		if a.Kind == "" {
+			a.Kind = "any"
+		}
+		a.MatchMode = strings.ToLower(strings.TrimSpace(a.MatchMode))
+		a.Scope = strings.ToLower(strings.TrimSpace(a.Scope))
+		a.Region = strings.ToLower(strings.TrimSpace(a.Region))
+		a.Button = strings.ToLower(strings.TrimSpace(a.Button))
+	}
+	return nil
+}
+
+// Validate performs read-only semantic validation of an Action. Call Normalize
+// first if the action may contain non-canonical enum spellings or missing defaults.
 func (a *Action) Validate() error {
 	checkPoint := func(name string, x, y *float64) error {
 		if x == nil || y == nil {
@@ -229,6 +277,28 @@ func (a *Action) Validate() error {
 		}
 		if *x < 0 || *x > 1 || *y < 0 || *y > 1 {
 			return fmt.Errorf("%s %s coordinates out of bounds [0,1]: (%.4f, %.4f)", a.Type, name, *x, *y)
+		}
+		return nil
+	}
+
+	lower := func(v string) string { return strings.ToLower(strings.TrimSpace(v)) }
+	checkEnum := func(field, value string, allowed ...string) error {
+		if value == "" {
+			return nil
+		}
+		for _, opt := range allowed {
+			if lower(value) == opt {
+				return nil
+			}
+		}
+		return fmt.Errorf("%s invalid %s %q", a.Type, field, value)
+	}
+	checkTimeout := func() error {
+		if a.TimeoutMs == nil {
+			return fmt.Errorf("%s requires timeout_ms", a.Type)
+		}
+		if *a.TimeoutMs <= 0 || *a.TimeoutMs > MaxWaitForTextMs {
+			return fmt.Errorf("%s timeout_ms must be in (0, %d], got %d", a.Type, MaxWaitForTextMs, *a.TimeoutMs)
 		}
 		return nil
 	}
@@ -263,11 +333,9 @@ func (a *Action) Validate() error {
 		if a.Key == nil || strings.TrimSpace(*a.Key) == "" {
 			return fmt.Errorf("key action requires non-empty key")
 		}
-		norm, err := input.NormalizeCombo(*a.Key)
-		if err != nil {
+		if _, err := input.NormalizeCombo(*a.Key); err != nil {
 			return err
 		}
-		a.Key = &norm
 		return nil
 
 	case ActType:
@@ -278,8 +346,7 @@ func (a *Action) Validate() error {
 
 	case ActWait:
 		if a.DurationMs == nil {
-			d := DefaultWaitMs
-			a.DurationMs = &d
+			return fmt.Errorf("wait requires duration_ms")
 		}
 		if *a.DurationMs <= 0 || *a.DurationMs > MaxWaitMs {
 			return fmt.Errorf("wait duration_ms must be in (0, %d], got %d", MaxWaitMs, *a.DurationMs)
@@ -292,126 +359,67 @@ func (a *Action) Validate() error {
 		if !hasWin && !hasApp {
 			return fmt.Errorf("activate action requires window_id or non-empty app")
 		}
-		if a.App != nil {
-			trimmed := strings.TrimSpace(*a.App)
-			a.App = &trimmed
-		}
 		return nil
 
 	case ActClickText, ActWaitForText:
 		if a.Text == nil || strings.TrimSpace(*a.Text) == "" {
 			return fmt.Errorf("%s requires non-empty text", a.Type)
 		}
-		if a.MatchMode != "" {
-			a.MatchMode = strings.ToLower(strings.TrimSpace(a.MatchMode))
-			if a.MatchMode != "exact" && a.MatchMode != "contains" {
-				return fmt.Errorf("%s invalid match_mode %q (want exact or contains)", a.Type, a.MatchMode)
-			}
+		if err := checkEnum("match_mode", a.MatchMode, "exact", "contains"); err != nil {
+			return err
 		}
-		if a.Scope != "" {
-			a.Scope = strings.ToLower(strings.TrimSpace(a.Scope))
-			if a.Scope != "window" && a.Scope != "screen" {
-				return fmt.Errorf("%s invalid scope %q (want window or screen)", a.Type, a.Scope)
-			}
+		if err := checkEnum("scope", a.Scope, "window", "screen"); err != nil {
+			return err
 		}
-		if a.Region != "" {
-			a.Region = strings.ToLower(strings.TrimSpace(a.Region))
-			switch a.Region {
-			case "top", "bottom", "left", "right", "center":
-			default:
-				return fmt.Errorf("%s invalid region %q", a.Type, a.Region)
-			}
+		if err := checkEnum("region", a.Region, "top", "bottom", "left", "right", "center"); err != nil {
+			return err
 		}
 		if a.Type == ActClickText {
-			if a.Button != "" {
-				a.Button = strings.ToLower(strings.TrimSpace(a.Button))
-				if a.Button != "left" && a.Button != "double" && a.Button != "right" {
-					return fmt.Errorf("click_text invalid button %q (want left, double, or right)", a.Button)
-				}
+			if err := checkEnum("button", a.Button, "left", "double", "right"); err != nil {
+				return err
 			}
 			for _, off := range []*float64{a.OffsetX, a.OffsetY} {
 				if off != nil && (math.IsNaN(*off) || math.IsInf(*off, 0) || *off < -1 || *off > 1) {
 					return fmt.Errorf("click_text offset out of normalized bounds [-1,1]: %v", *off)
 				}
 			}
-		} else {
-			if a.TimeoutMs == nil {
-				d := DefaultWaitForTextMs
-				a.TimeoutMs = &d
-			}
-			if *a.TimeoutMs <= 0 || *a.TimeoutMs > MaxWaitForTextMs {
-				return fmt.Errorf("wait_for_text timeout_ms must be in (0, %d], got %d", MaxWaitForTextMs, *a.TimeoutMs)
-			}
+			return nil
 		}
-		return nil
+		return checkTimeout()
 
 	case ActClickNear:
-		// Forgiving alias: accept text as anchor if anchor is omitted.
-		if (a.Anchor == nil || strings.TrimSpace(*a.Anchor) == "") && a.Text != nil && strings.TrimSpace(*a.Text) != "" {
-			cp := strings.TrimSpace(*a.Text)
-			a.Anchor = &cp
-		}
 		if a.Anchor == nil || strings.TrimSpace(*a.Anchor) == "" {
 			return fmt.Errorf("click_near requires non-empty anchor")
 		}
-		a.Direction = strings.ToLower(strings.TrimSpace(a.Direction))
-		if a.Direction == "" {
-			a.Direction = "right"
+		if a.Direction != "" {
+			if err := checkEnum("direction", a.Direction, "right", "left", "below", "above"); err != nil {
+				return fmt.Errorf("click_near invalid direction %q (want right, left, below, or above)", a.Direction)
+			}
 		}
-		switch a.Direction {
-		case "right", "left", "below", "above":
-		default:
-			return fmt.Errorf("click_near invalid direction %q (want right, left, below, or above)", a.Direction)
-		}
-		a.Kind = strings.ToLower(strings.TrimSpace(a.Kind))
-		if a.Kind == "" {
-			a.Kind = "any"
-		}
-		switch a.Kind {
-		case "any", "icon", "control", "a11y", "input":
-		default:
-			return fmt.Errorf("click_near invalid kind %q (want any, icon, control, a11y, or input)", a.Kind)
+		if a.Kind != "" {
+			if err := checkEnum("kind", a.Kind, "any", "icon", "control", "a11y", "input"); err != nil {
+				return fmt.Errorf("click_near invalid kind %q (want any, icon, control, a11y, or input)", a.Kind)
+			}
 		}
 		if a.Index != nil && *a.Index < 0 {
 			return fmt.Errorf("click_near index must be >= 0, got %d", *a.Index)
 		}
-		if a.MatchMode != "" {
-			a.MatchMode = strings.ToLower(strings.TrimSpace(a.MatchMode))
-			if a.MatchMode != "exact" && a.MatchMode != "contains" {
-				return fmt.Errorf("click_near invalid match_mode %q (want exact or contains)", a.MatchMode)
-			}
+		if err := checkEnum("match_mode", a.MatchMode, "exact", "contains"); err != nil {
+			return err
 		}
-		if a.Scope != "" {
-			a.Scope = strings.ToLower(strings.TrimSpace(a.Scope))
-			if a.Scope != "window" && a.Scope != "screen" {
-				return fmt.Errorf("click_near invalid scope %q (want window or screen)", a.Scope)
-			}
+		if err := checkEnum("scope", a.Scope, "window", "screen"); err != nil {
+			return err
 		}
-		if a.Region != "" {
-			a.Region = strings.ToLower(strings.TrimSpace(a.Region))
-			switch a.Region {
-			case "top", "bottom", "left", "right", "center":
-			default:
-				return fmt.Errorf("click_near invalid region %q", a.Region)
-			}
+		if err := checkEnum("region", a.Region, "top", "bottom", "left", "right", "center"); err != nil {
+			return err
 		}
-		if a.Button != "" {
-			a.Button = strings.ToLower(strings.TrimSpace(a.Button))
-			if a.Button != "left" && a.Button != "double" && a.Button != "right" {
-				return fmt.Errorf("click_near invalid button %q (want left, double, or right)", a.Button)
-			}
+		if err := checkEnum("button", a.Button, "left", "double", "right"); err != nil {
+			return err
 		}
 		return nil
 
 	case ActWaitForChange:
-		if a.TimeoutMs == nil {
-			d := DefaultWaitForTextMs
-			a.TimeoutMs = &d
-		}
-		if *a.TimeoutMs <= 0 || *a.TimeoutMs > MaxWaitForTextMs {
-			return fmt.Errorf("wait_for_change timeout_ms must be in (0, %d], got %d", MaxWaitForTextMs, *a.TimeoutMs)
-		}
-		return nil
+		return checkTimeout()
 
 	case ActDone, ActFail:
 		return nil
