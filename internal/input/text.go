@@ -2,6 +2,7 @@ package input
 
 import (
 	"bytes"
+	"computer-use/internal/ctxutil"
 	"context"
 	"fmt"
 	"os"
@@ -175,7 +176,7 @@ func (t *ClipboardTextInjector) TypeText(ctx context.Context, text string, windo
 		}()
 	}
 
-	if err := sleepDuration(ctx, t.PrePasteWait); err != nil {
+	if err := ctxutil.Sleep(ctx, t.PrePasteWait); err != nil {
 		return err
 	}
 
@@ -190,19 +191,5 @@ func (t *ClipboardTextInjector) TypeText(ctx context.Context, text string, windo
 	if !t.PreserveClipboard {
 		return nil
 	}
-	return sleepDuration(ctx, t.PasteSettle)
-}
-
-func sleepDuration(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	tm := time.NewTimer(d)
-	defer tm.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-tm.C:
-		return nil
-	}
+	return ctxutil.Sleep(ctx, t.PasteSettle)
 }

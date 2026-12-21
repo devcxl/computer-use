@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"computer-use/internal/ctxutil"
 	"computer-use/internal/input"
 	"github.com/jezek/xgb/xproto"
 	"github.com/jezek/xgb/xtest"
@@ -146,7 +147,7 @@ func (b *XTestBackend) Click(ctx context.Context, x, y int, btn input.MouseButto
 	defer b.mu.Unlock()
 
 	b.fakeMotion(x, y)
-	if err := waitCtx(ctx, 5*time.Millisecond); err != nil {
+	if err := ctxutil.Sleep(ctx, 5*time.Millisecond); err != nil {
 		return err
 	}
 
@@ -155,7 +156,7 @@ func (b *XTestBackend) Click(ctx context.Context, x, y int, btn input.MouseButto
 			return err
 		}
 		b.fakeButton(true, detail)
-		errWait := waitCtx(ctx, 12*time.Millisecond)
+		errWait := ctxutil.Sleep(ctx, 12*time.Millisecond)
 		// Always release the button even if cancelled mid-click.
 		b.fakeButton(false, detail)
 		b.sync()
@@ -163,7 +164,7 @@ func (b *XTestBackend) Click(ctx context.Context, x, y int, btn input.MouseButto
 			return errWait
 		}
 		if i < count-1 {
-			if err := waitCtx(ctx, 40*time.Millisecond); err != nil {
+			if err := ctxutil.Sleep(ctx, 40*time.Millisecond); err != nil {
 				return err
 			}
 		}
@@ -187,7 +188,7 @@ func (b *XTestBackend) Drag(ctx context.Context, x1, y1, x2, y2 int, btn input.M
 		return err
 	}
 	b.fakeMotion(x1, y1)
-	if err := waitCtx(ctx, 8*time.Millisecond); err != nil {
+	if err := ctxutil.Sleep(ctx, 8*time.Millisecond); err != nil {
 		return err
 	}
 	b.fakeButton(true, detail)
@@ -204,7 +205,7 @@ func (b *XTestBackend) Drag(ctx context.Context, x1, y1, x2, y2 int, btn input.M
 	stepDelay := duration / time.Duration(steps)
 
 	for i := 1; i <= steps; i++ {
-		if err := waitCtx(ctx, stepDelay); err != nil {
+		if err := ctxutil.Sleep(ctx, stepDelay); err != nil {
 			return err
 		}
 		t := float64(i) / float64(steps)
@@ -213,7 +214,7 @@ func (b *XTestBackend) Drag(ctx context.Context, x1, y1, x2, y2 int, btn input.M
 		b.fakeMotion(cx, cy)
 	}
 
-	return waitCtx(ctx, 10*time.Millisecond)
+	return ctxutil.Sleep(ctx, 10*time.Millisecond)
 }
 
 func (b *XTestBackend) Scroll(ctx context.Context, x, y, dy, dx int) error {
@@ -245,7 +246,7 @@ func (b *XTestBackend) Scroll(ctx context.Context, x, y, dy, dx int) error {
 			b.fakeButton(true, btn)
 			b.fakeButton(false, btn)
 			if i < n-1 {
-				if err := waitCtx(ctx, 6*time.Millisecond); err != nil {
+				if err := ctxutil.Sleep(ctx, 6*time.Millisecond); err != nil {
 					return err
 				}
 			}
@@ -324,43 +325,29 @@ func (b *XTestBackend) Key(ctx context.Context, combo string) error {
 	for _, kc := range modKeycodes {
 		b.fakeKey(true, kc)
 		pressed = append(pressed, kc)
-		if err := waitCtx(ctx, 4*time.Millisecond); err != nil {
+		if err := ctxutil.Sleep(ctx, 4*time.Millisecond); err != nil {
 			return err
 		}
 	}
 
 	if mainKC != 0 {
 		b.fakeKey(true, mainKC)
-		errWait := waitCtx(ctx, 10*time.Millisecond)
+		errWait := ctxutil.Sleep(ctx, 10*time.Millisecond)
 		b.fakeKey(false, mainKC)
 		if errWait != nil {
 			return errWait
 		}
 	} else {
 		// Standalone modifier press (e.g., "super"): brief hold before deferred release.
-		if err := waitCtx(ctx, 20*time.Millisecond); err != nil {
+		if err := ctxutil.Sleep(ctx, 20*time.Millisecond); err != nil {
 			return err
 		}
 	}
 
-	return waitCtx(ctx, 5*time.Millisecond)
+	return ctxutil.Sleep(ctx, 5*time.Millisecond)
 }
 
 func (b *XTestBackend) Close() error {
 	// Conn lifecycle is managed by its owner.
 	return nil
-}
-
-func waitCtx(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
 }

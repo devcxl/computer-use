@@ -4,7 +4,7 @@ import (
 	"image"
 	"testing"
 
-	"computer-use/internal/ocr"
+	"computer-use/internal/locate"
 )
 
 func TestHasStateBitmask(t *testing.T) {
@@ -47,7 +47,7 @@ func TestMatchElementsAriaLabel(t *testing.T) {
 		},
 	}
 
-	cand, _, err := Match(elems, base, ocr.Query{Text: "复制密钥"})
+	cand, _, err := Match(elems, base, locate.Query{Text: "复制密钥"})
 	if err != nil {
 		t.Fatalf("expected match on icon description, got err: %v", err)
 	}

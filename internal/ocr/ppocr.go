@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"computer-use/internal/imageutil"
 	"computer-use/internal/ort"
 )
 
@@ -186,7 +187,7 @@ func (e *PPOCREngine) recognize(ctx context.Context, img *image.RGBA, limitSide 
 	if useCache {
 		e.cacheMu.Lock()
 		if e.lastFrame != nil && time.Since(e.lastAt) < e.cfg.CacheTTL {
-			if frameDiffRatio(e.lastFrame, img, 12) < e.cfg.CacheDiffThresh {
+			if imageutil.DiffRatio(e.lastFrame, img, 12) < e.cfg.CacheDiffThresh {
 				items := make([]Item, len(e.lastItems))
 				copy(items, e.lastItems)
 				e.cacheMu.Unlock()
@@ -459,10 +460,10 @@ func extractDBBoxes(prob []float32, w, h, origW, origH int, thresh, boxThresh fl
 		ex1 := math.Min(float64(w), float64(maxX+1)+d)
 		ey1 := math.Min(float64(h), float64(maxY+1)+d)
 
-		ox0 := clampInt(int(math.Floor(ex0*scaleX)), 0, origW)
-		oy0 := clampInt(int(math.Floor(ey0*scaleY)), 0, origH)
-		ox1 := clampInt(int(math.Ceil(ex1*scaleX)), 0, origW)
-		oy1 := clampInt(int(math.Ceil(ey1*scaleY)), 0, origH)
+		ox0 := imageutil.ClampInt(int(math.Floor(ex0*scaleX)), 0, origW)
+		oy0 := imageutil.ClampInt(int(math.Floor(ey0*scaleY)), 0, origH)
+		ox1 := imageutil.ClampInt(int(math.Ceil(ex1*scaleX)), 0, origW)
+		oy1 := imageutil.ClampInt(int(math.Ceil(ey1*scaleY)), 0, origH)
 
 		if ox1-ox0 < 4 || oy1-oy0 < 4 {
 			continue
@@ -483,9 +484,9 @@ type recJob struct {
 }
 
 const (
-	recInputH   = 48
-	recMinW     = 16
-	recMaxW     = 1280
+	recInputH = 48
+	recMinW   = 16
+	recMaxW   = 1280
 )
 
 func (e *PPOCREngine) recognizeBoxes(ctx context.Context, img *image.RGBA, boxes []Box) ([]Item, error) {
@@ -603,8 +604,8 @@ func fillRecSample(dst []float32, img *image.RGBA, box Box, targetW, batchMaxW i
 		fy := float32(sy - float64(y0))
 		wy0 := 1 - fy
 
-		iy0 := clampInt(box.Y+y0, 0, imgH-1)
-		iy1 := clampInt(box.Y+y1, 0, imgH-1)
+		iy0 := imageutil.ClampInt(box.Y+y0, 0, imgH-1)
+		iy1 := imageutil.ClampInt(box.Y+y1, 0, imgH-1)
 		row0 := iy0 * img.Stride
 		row1 := iy1 * img.Stride
 		dstRow := y * batchMaxW
@@ -625,8 +626,8 @@ func fillRecSample(dst []float32, img *image.RGBA, box Box, targetW, batchMaxW i
 			fx := float32(sx - float64(x0))
 			wx0 := 1 - fx
 
-			ix0 := clampInt(box.X+x0, 0, imgW-1)
-			ix1 := clampInt(box.X+x1, 0, imgW-1)
+			ix0 := imageutil.ClampInt(box.X+x0, 0, imgW-1)
+			ix1 := imageutil.ClampInt(box.X+x1, 0, imgW-1)
 
 			p00 := row0 + ix0*4
 			p01 := row0 + ix1*4
@@ -746,19 +747,9 @@ func sortItemsReadingOrder(items []Item) {
 		if lineTol < 8 {
 			lineTol = 8
 		}
-		if absInt(a.Y-b.Y) <= lineTol {
+		if imageutil.AbsInt(a.Y-b.Y) <= lineTol {
 			return a.X < b.X
 		}
 		return a.Y < b.Y
 	})
-}
-
-func clampInt(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
 }

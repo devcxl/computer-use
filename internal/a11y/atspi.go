@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"computer-use/internal/ocr"
+	"computer-use/internal/locate"
 	"computer-use/internal/x11"
 	"github.com/godbus/dbus/v5"
 )
@@ -521,10 +521,10 @@ func normalizeRole(role string) string {
 	}
 }
 
-// Match converts AT-SPI2 elements with non-empty labels into ocr.Item entries relative to baseRect
+// Match converts AT-SPI2 elements with non-empty labels into locate.Item entries relative to baseRect
 // and reuses the exact same normalization/region/occurrence matching semantics as OCR.
-func Match(elems []Element, baseRect image.Rectangle, q ocr.Query) (ocr.Candidate, []ocr.Candidate, error) {
-	items := make([]ocr.Item, 0, len(elems))
+func Match(elems []Element, baseRect image.Rectangle, q locate.Query) (locate.Candidate, []locate.Candidate, error) {
+	items := make([]locate.Item, 0, len(elems))
 	for _, e := range elems {
 		label := e.Label()
 		if label == "" || e.Disabled {
@@ -534,10 +534,10 @@ func Match(elems []Element, baseRect image.Rectangle, q ocr.Query) (ocr.Candidat
 		if box.Dx() <= 0 || box.Dy() <= 0 {
 			continue
 		}
-		items = append(items, ocr.Item{
+		items = append(items, locate.Item{
 			Text:  label,
 			Score: 1.0,
-			Box: ocr.Box{
+			Box: locate.Box{
 				X:      box.Min.X,
 				Y:      box.Min.Y,
 				Width:  box.Dx(),
@@ -545,5 +545,5 @@ func Match(elems []Element, baseRect image.Rectangle, q ocr.Query) (ocr.Candidat
 			},
 		})
 	}
-	return ocr.Match(items, baseRect.Dx(), baseRect.Dy(), q)
+	return locate.Match(items, baseRect.Dx(), baseRect.Dy(), q)
 }

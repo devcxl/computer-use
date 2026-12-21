@@ -12,22 +12,35 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"computer-use/internal/imageutil"
+	"computer-use/internal/locate"
 )
 
-// Box represents a bounding box in pixels relative to the image passed to Recognize.
-type Box struct {
-	X      int `json:"x"`
-	Y      int `json:"y"`
-	Width  int `json:"width"`
-	Height int `json:"height"`
+// Box and Item alias the shared text-matching types so ocr and a11y agree.
+type Box = locate.Box
+type Item = locate.Item
+
+// Match and its query/result types are shared with a11y through internal/locate.
+type (
+	Query          = locate.Query
+	Candidate      = locate.Candidate
+	AmbiguousError = locate.AmbiguousError
+	NotFoundError  = locate.NotFoundError
+)
+
+const (
+	MatchExact    = locate.MatchExact
+	MatchContains = locate.MatchContains
+)
+
+// Match searches items for the query; see internal/locate.Match.
+func Match(items []Item, imgW, imgH int, q Query) (Candidate, []Candidate, error) {
+	return locate.Match(items, imgW, imgH, q)
 }
 
-// Item represents one recognized text span.
-type Item struct {
-	Text  string  `json:"text"`
-	Score float64 `json:"score"`
-	Box   Box     `json:"box"`
-}
+// NormalizeText normalizes full-width characters and whitespace; see internal/locate.
+func NormalizeText(s string) string { return locate.NormalizeText(s) }
 
 // Result holds all recognized items for a frame.
 type Result struct {
@@ -60,10 +73,10 @@ type HTTPClient struct {
 	disableCache    bool
 	httpClient      *http.Client
 
-	cacheMu    sync.Mutex
-	lastFrame  *image.RGBA
-	lastItems  []Item
-	lastAt     time.Time
+	cacheMu   sync.Mutex
+	lastFrame *image.RGBA
+	lastItems []Item
+	lastAt    time.Time
 }
 
 // NewHTTPClient creates a validated OCR HTTPClient.
@@ -109,7 +122,7 @@ func (c *HTTPClient) Recognize(ctx context.Context, img *image.RGBA) (Result, er
 	if !c.disableCache {
 		c.cacheMu.Lock()
 		if c.lastFrame != nil && time.Since(c.lastAt) < c.cacheTTL {
-			if frameDiffRatio(c.lastFrame, img, 12) < c.cacheDiffThresh {
+			if imageutil.DiffRatio(c.lastFrame, img, 12) < c.cacheDiffThresh {
 				items := make([]Item, len(c.lastItems))
 				copy(items, c.lastItems)
 				c.cacheMu.Unlock()
@@ -181,44 +194,4 @@ func (c *HTTPClient) Recognize(ctx context.Context, img *image.RGBA) (Result, er
 		Items:     filtered,
 		Cached:    false,
 	}, nil
-}
-
-// frameDiffRatio computes subsampled RGB diff ratio to tolerate minor flicker/cursor noise in OCR cache.
-func frameDiffRatio(a, b *image.RGBA, pixelDelta uint8) float64 {
-	if a == nil || b == nil {
-		return 1.0
-	}
-	ab, bb := a.Bounds(), b.Bounds()
-	w, h := ab.Dx(), ab.Dy()
-	if w <= 0 || h <= 0 || w != bb.Dx() || h != bb.Dy() {
-		return 1.0
-	}
-	step := max(1, w/640)
-	delta := int(pixelDelta)
-	var total, changed int
-	for y := 0; y < h; y += step {
-		aRow := y * a.Stride
-		bRow := y * b.Stride
-		for x := 0; x < w; x += step {
-			total++
-			ai := aRow + x*4
-			bi := bRow + x*4
-			if absInt(int(a.Pix[ai+0])-int(b.Pix[bi+0])) >= delta ||
-				absInt(int(a.Pix[ai+1])-int(b.Pix[bi+1])) >= delta ||
-				absInt(int(a.Pix[ai+2])-int(b.Pix[bi+2])) >= delta {
-				changed++
-			}
-		}
-	}
-	if total == 0 {
-		return 0
-	}
-	return float64(changed) / float64(total)
-}
-
-func absInt(v int) int {
-	if v < 0 {
-		return -v
-	}
-	return v
 }

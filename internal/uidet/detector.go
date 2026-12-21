@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"image"
+
+	"computer-use/internal/imageutil"
 	"math"
 	"path/filepath"
 	"sort"
@@ -145,7 +147,7 @@ func (d *ONNXDetector) Detect(ctx context.Context, img *image.RGBA) (Result, err
 	if !d.cfg.DisableCache {
 		d.cacheMu.Lock()
 		if d.lastFrame != nil && time.Since(d.lastAt) < d.cfg.CacheTTL {
-			if frameDiffRatio(d.lastFrame, img, 12) < d.cfg.CacheDiffThresh {
+			if imageutil.DiffRatio(d.lastFrame, img, 12) < d.cfg.CacheDiffThresh {
 				cp := make([]Detection, len(d.lastDets))
 				copy(cp, d.lastDets)
 				d.cacheMu.Unlock()
@@ -300,10 +302,10 @@ func decodeYOLO(
 			x1 *= float64(inputSize)
 			y1 *= float64(inputSize)
 		}
-		ox0 := clampInt(int(math.Floor((x0-float64(padX))/scale)), 0, origW)
-		oy0 := clampInt(int(math.Floor((y0-float64(padY))/scale)), 0, origH)
-		ox1 := clampInt(int(math.Ceil((x1-float64(padX))/scale)), 0, origW)
-		oy1 := clampInt(int(math.Ceil((y1-float64(padY))/scale)), 0, origH)
+		ox0 := imageutil.ClampInt(int(math.Floor((x0-float64(padX))/scale)), 0, origW)
+		oy0 := imageutil.ClampInt(int(math.Floor((y0-float64(padY))/scale)), 0, origH)
+		ox1 := imageutil.ClampInt(int(math.Ceil((x1-float64(padX))/scale)), 0, origW)
+		oy1 := imageutil.ClampInt(int(math.Ceil((y1-float64(padY))/scale)), 0, origH)
 
 		bw, bh := ox1-ox0, oy1-oy0
 		if bw < 8 || bh < 8 || bw*bh > maxArea {
@@ -406,53 +408,4 @@ func boxIOU(a, b image.Rectangle) float64 {
 		return 0
 	}
 	return ia / ua
-}
-
-func frameDiffRatio(a, b *image.RGBA, pixelDelta uint8) float64 {
-	if a == nil || b == nil {
-		return 1.0
-	}
-	ab, bb := a.Bounds(), b.Bounds()
-	w, h := ab.Dx(), ab.Dy()
-	if w <= 0 || h <= 0 || w != bb.Dx() || h != bb.Dy() {
-		return 1.0
-	}
-	step := max(1, w/640)
-	delta := int(pixelDelta)
-	var total, changed int
-	for y := 0; y < h; y += step {
-		aRow := y * a.Stride
-		bRow := y * b.Stride
-		for x := 0; x < w; x += step {
-			total++
-			ai := aRow + x*4
-			bi := bRow + x*4
-			if absInt(int(a.Pix[ai+0])-int(b.Pix[bi+0])) >= delta ||
-				absInt(int(a.Pix[ai+1])-int(b.Pix[bi+1])) >= delta ||
-				absInt(int(a.Pix[ai+2])-int(b.Pix[bi+2])) >= delta {
-				changed++
-			}
-		}
-	}
-	if total == 0 {
-		return 0
-	}
-	return float64(changed) / float64(total)
-}
-
-func clampInt(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
-
-func absInt(v int) int {
-	if v < 0 {
-		return -v
-	}
-	return v
 }

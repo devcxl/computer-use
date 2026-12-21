@@ -1,4 +1,6 @@
-package ocr
+// Package locate contains pure text matching over normalized items: no OCR, image,
+// X11, or accessibility dependencies. Both ocr and a11y provide items into it.
+package locate
 
 import (
 	"fmt"
@@ -7,6 +9,21 @@ import (
 	"strings"
 	"unicode"
 )
+
+// Box represents a bounding box in pixels relative to the source image.
+type Box struct {
+	X      int `json:"x"`
+	Y      int `json:"y"`
+	Width  int `json:"width"`
+	Height int `json:"height"`
+}
+
+// Item represents one candidate text span (from OCR or an accessibility label).
+type Item struct {
+	Text  string  `json:"text"`
+	Score float64 `json:"score"`
+	Box   Box     `json:"box"`
+}
 
 const (
 	MatchExact    = "exact"
@@ -258,4 +275,11 @@ func inRegion(cx, cy, imgW, imgH int, region string) bool {
 	default:
 		return true
 	}
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
