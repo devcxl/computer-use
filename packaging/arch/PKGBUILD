@@ -1,0 +1,27 @@
+# Maintainer: devcxl <https://github.com/devcxl>
+pkgname=computer-use
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Lightweight Linux X11 desktop automation MCP server with embedded ONNX Runtime OCR"
+arch=('x86_64')
+url="https://github.com/devcxl/computer-use"
+license=('custom')
+depends=('onnxruntime' 'xsel' 'xorg-xrandr')
+makedepends=('go')
+options=('!debug')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export CGO_ENABLED=1
+  export GOFLAGS="-trimpath"
+  go build -ldflags="-s -w" -o "${pkgname}" ./cmd/computer-use
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  install -Dm755 "${pkgname}" "${pkgdir}/usr/bin/${pkgname}"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+  install -Dm644 DESIGN.md "${pkgdir}/usr/share/doc/${pkgname}/DESIGN.md"
+}

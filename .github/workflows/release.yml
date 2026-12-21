@@ -44,21 +44,48 @@ jobs:
           mkdir -p dist
           VERSION="${GITHUB_REF_NAME}"
 
-          # Linux amd64 with embedded ONNX Runtime (requires system libonnxruntime at runtime)
+          # Default Linux amd64 binary: CGO + embedded ONNX Runtime (requires system libonnxruntime)
           CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
             go build -trimpath -ldflags="-s -w" \
-            -o "dist/computer-use_${VERSION}_linux_amd64_onnx" ./cmd/computer-use
+            -o "dist/computer-use_${VERSION}_linux_amd64" ./cmd/computer-use
 
-          # Portable static binaries (CGO disabled, external OCR sidecar only)
+          # Portable static binaries (CGO disabled, no embedded OCR)
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
             go build -trimpath -ldflags="-s -w" \
-            -o "dist/computer-use_${VERSION}_linux_amd64" ./cmd/computer-use
+            -o "dist/computer-use_${VERSION}_linux_amd64_static" ./cmd/computer-use
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
             go build -trimpath -ldflags="-s -w" \
             -o "dist/computer-use_${VERSION}_linux_arm64" ./cmd/computer-use
 
+      - name: Build Arch Linux package
+        run: |
+          set -euo pipefail
+          PKGVER="${GITHUB_REF_NAME#v}"
+          mkdir -p /tmp/archpkg
+          cp packaging/arch/PKGBUILD /tmp/archpkg/PKGBUILD
+          sed -i "s/^pkgver=.*/pkgver=${PKGVER}/" /tmp/archpkg/PKGBUILD
+          git archive --format=tar.gz --prefix="computer-use-${PKGVER}/" \
+            -o "/tmp/archpkg/computer-use-${PKGVER}.tar.gz" HEAD
+          SUM="$(sha256sum "/tmp/archpkg/computer-use-${PKGVER}.tar.gz" | awk '{print $1}')"
+          sed -i "s/^sha256sums=.*/sha256sums=('${SUM}')/" /tmp/archpkg/PKGBUILD
+
+          docker run --rm -v /tmp/archpkg:/pkg -w /pkg archlinux:base-devel bash -euo pipefail -c '
+            pacman -Syu --noconfirm --needed >/dev/null
+            pacman -S --noconfirm --needed go onnxruntime-cpu xsel xorg-xrandr >/dev/null
+            useradd -m builder
+            chown -R builder:builder /pkg
+            cd /pkg
+            su builder -c "makepkg -f --nodeps --noconfirm"
+          '
+          cp /tmp/archpkg/*.pkg.tar.zst dist/
+          tar -tf dist/*.pkg.tar.zst | head -20
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
           cd dist
-          sha256sum * > "SHA256SUMS_${VERSION}.txt"
+          sha256sum computer-use_* *.pkg.tar.zst > "SHA256SUMS_${GITHUB_REF_NAME}.txt"
+          cat "SHA256SUMS_${GITHUB_REF_NAME}.txt"
 
       - name: Create draft release
         uses: softprops/action-gh-release@v2
@@ -67,4 +94,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist/computer-use_*
+            dist/*.pkg.tar.zst
             dist/SHA256SUMS_*

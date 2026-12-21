@@ -32,6 +32,11 @@ go test -race ./...
 go build -o bin/computer-use ./cmd/computer-use
 ```
 
+## 发布与打包
+
+- Release 默认产物 `computer-use_vX.Y.Z_linux_amd64` 为启用 CGO 与内嵌 ONNX Runtime 的完整功能版（运行期需系统安装 `onnxruntime` 对应包）；另提供 `_static` 静态便携版。
+- Arch Linux 包：`computer-use_vX.Y.Z-1-x86_64.pkg.tar.zst`，PKGBUILD 位于 `packaging/arch/PKGBUILD`，本地可在该目录执行 `makepkg -si` 构建安装。
+
 ## 快速上手
 
 ```bash

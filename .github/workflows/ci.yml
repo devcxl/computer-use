@@ -43,10 +43,10 @@ jobs:
       - name: go test (race)
         run: go test -race -count=1 ./...
 
-      - name: go build (CGO + embedded ONNX Runtime)
+      - name: "go build (default: CGO + embedded ONNX Runtime)"
         run: |
           set -euo pipefail
-          go build -trimpath -o bin/computer-use ./cmd/computer-use
+          go build -trimpath -ldflags="-s -w" -o bin/computer-use ./cmd/computer-use
 
       - name: go build (CGO disabled static binary)
         run: |
@@ -71,3 +71,31 @@ jobs:
           set -euo pipefail
           pnpm install --frozen-lockfile
           pnpm run build
+
+  arch-package:
+    name: Arch Linux Package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Arch Linux package
+        run: |
+          set -euo pipefail
+          PKGVER="$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD)"
+          mkdir -p /tmp/archpkg
+          cp packaging/arch/PKGBUILD /tmp/archpkg/PKGBUILD
+          git archive --format=tar.gz --prefix="computer-use-${PKGVER}/" \
+            -o "/tmp/archpkg/computer-use-${PKGVER}.tar.gz" HEAD
+          SUM="$(sha256sum "/tmp/archpkg/computer-use-${PKGVER}.tar.gz" | awk '{print $1}')"
+          sed -i "s/^sha256sums=.*/sha256sums=('${SUM}')/" /tmp/archpkg/PKGBUILD
+
+          docker run --rm -v /tmp/archpkg:/pkg -w /pkg archlinux:base-devel bash -euo pipefail -c '
+            pacman -Syu --noconfirm --needed >/dev/null
+            pacman -S --noconfirm --needed go onnxruntime-cpu xsel xorg-xrandr >/dev/null
+            useradd -m builder
+            chown -R builder:builder /pkg
+            cd /pkg
+            su builder -c "makepkg -f --nodeps --noconfirm"
+          '
+          ls -l /tmp/archpkg/*.pkg.tar.zst
+          tar -tf /tmp/archpkg/*.pkg.tar.zst | head -20
