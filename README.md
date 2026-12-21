@@ -1,57 +1,68 @@
 # computer-use
 
-轻量级 Linux X11 桌面自动化工具（Go 单二进制，内置 ONNX Runtime PP-OCRv4 中文语义定位），面向 Manjaro + Xfce + X11 与外部 MCP Agent / 云端 OpenAI 兼容 VLM。
+轻量级 Linux X11 桌面自动化工具与 MCP Server：纯 Go 单二进制 + 内嵌 ONNX Runtime（PP-OCRv4 中文 OCR / OmniParser 图标检测 / AT-SPI2 无障碍），面向 Manjaro + Xfce + X11，可接入外部 MCP Agent 或独立运行云端 OpenAI 兼容 VLM。
 
-## 文档导航
+## 特性
 
-- 完整设计稿：[DESIGN.md](./DESIGN.md)
-- 使用指南：[docs/guide/getting-started.md](./docs/guide/getting-started.md)
-- MCP 模式接入指南：[docs/guide/mcp.md](./docs/guide/mcp.md)
-- 配置指南：[docs/guide/configuration.md](./docs/guide/configuration.md)
-- 安全护栏与急停：[docs/guide/safety.md](./docs/guide/safety.md)
-- 架构与实现原理：[docs/guide/architecture.md](./docs/guide/architecture.md)
+- **开箱即用的 MCP Server**：通过标准 MCP（stdio）暴露 4 个高内聚工具，兼容 Claude Code、Cursor、OpenCode 等客户端。
+- **内置语义定位**：本地 OCR、AT-SPI2 无障碍树与图标检测，支持 `click_text` / `click_near` / `wait_for_text` / Set-of-Mark `mark_id`，大幅减少模型看图回合。
+- **安全护栏**：黑名单热键、危险区域确认、全局急停热键（默认 `Super+F12`）、左上角 Fail-safe、物理鼠标接管（`user_takeover`）与永久熔断。
+- **双阶段生效校验**：动作后按帧差确认界面是否变化，点空时返回 `nearby_targets` 辅助纠偏。
+- **可审计**：支持 MCP 调用日志 `session.jsonl`，`run` / `smoke` 自动保存每步截图与决策记录。
 
-### 本地预览 VitePress 文档站点
+## 安装
+
+### Arch Linux / Manjaro（推荐）
 
 ```bash
-cd docs
-pnpm install
-pnpm run dev
+# 方式一：使用 Release 中的 Arch 包
+sudo pacman -U computer-use-0.1.0-1-x86_64.pkg.tar.zst
+
+# 方式二：从本地 PKGBUILD 构建安装
+sudo pacman -S --needed base-devel go onnxruntime-cpu xsel xorg-xrandr
+cd packaging/arch && makepkg -si
 ```
 
-## 快速构建与测试
+### 源码构建
 
 ```bash
-# 系统依赖（Manjaro / Arch）
-sudo pacman -S xsel xorg-xrandr onnxruntime
+# 系统依赖（onnxruntime-cpu 可替换为 onnxruntime-cuda）
+sudo pacman -S xsel xorg-xrandr onnxruntime-cpu
 
-# 运行离线单元测试（含竞态检测）
 go test -race ./...
-
-# 编译单二进制（默认启用内嵌 ONNX OCR；若不需要内嵌 OCR 可用 CGO_ENABLED=0）
-go build -o bin/computer-use ./cmd/computer-use
+go build -trimpath -o bin/computer-use ./cmd/computer-use
+# 不需要内嵌 OCR / 图标检测时可构建静态版：
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/computer-use ./cmd/computer-use
 ```
 
-## 发布与打包
+### Release 产物
 
-- Release 默认产物 `computer-use_vX.Y.Z_linux_amd64` 为启用 CGO 与内嵌 ONNX Runtime 的完整功能版（运行期需系统安装 `onnxruntime` 对应包）；另提供 `_static` 静态便携版。
-- Arch Linux 包：`computer-use_vX.Y.Z-1-x86_64.pkg.tar.zst`，PKGBUILD 位于 `packaging/arch/PKGBUILD`，本地可在该目录执行 `makepkg -si` 构建安装。
+| 产物 | 说明 |
+|---|---|
+| `computer-use-<ver>-1-x86_64.pkg.tar.zst` | Arch Linux 包（默认启用 ONNX） |
+| `computer-use_v<ver>_linux_amd64` | 默认二进制，CGO + 内嵌 ONNX Runtime（运行期需系统 `onnxruntime`） |
+| `computer-use_v<ver>_linux_amd64_static` | 静态便携版（无内嵌 OCR） |
+| `computer-use_v<ver>_linux_arm64` | ARM64 静态版 |
 
 ## 快速上手
 
 ```bash
-# 1. M0 环境探针（只读验证截屏、活动窗口与 xsel 剪贴板）
+# 1. 环境探针：只读验证截屏、活动窗口与 xsel 剪贴板
 ./bin/computer-use probe -out probe.jpg
 
-# 2. 一次性下载内嵌 PP-OCRv4 中文模型（~15 MB 到 ~/.cache/computer-use/ocr/）
+# 2. 一次性下载内嵌模型（PP-OCRv4 约 15 MB + OmniParser 约 12 MB，存到 ~/.cache/computer-use/ocr/）
 ./bin/computer-use ocr-init
-./bin/computer-use ocr-probe probe.jpg   # 可选：本地验证识别速度与准确率
 
-# 3. M1 端到端冒烟（隔离终端 + 中英文粘贴 + 双阶段帧差校验 + 日志落盘）
+# 可选：验证本地 OCR 与图标/开关检测
+./bin/computer-use ocr-probe probe.jpg
+./bin/computer-use ui-probe -out marked.png probe.jpg
+./bin/computer-use a11y-probe
+
+# 3. 端到端冒烟：隔离终端 + 中英文粘贴 + 帧差校验 + 日志落盘
 ./bin/computer-use smoke -keep-terminal
 
-# 4. MCP 模式（自动加载内嵌 OCR，供 Claude Code / Cursor / OpenCode / Antigravity 调用）
-./bin/computer-use mcp -coord-scale grid_1000 -max-dim 896
+# 4. 启动 MCP Server（模型初始化后自动启用内嵌 OCR / 图标检测）
+./bin/computer-use mcp -coord-scale grid_1000 -max-dim 896 -log-dir /tmp/cu-mcp-logs
 
 # 5. 独立运行云端 VLM 循环
 export CU_BASE_URL="https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -61,10 +72,108 @@ export CU_COORD_SCALE="grid_1000"
 ./bin/computer-use run "打开系统设置并查看显示分辨率"
 ```
 
+## MCP 方式使用
+
+### 客户端配置示例
+
+```json
+{
+  "mcpServers": {
+    "computer-use": {
+      "command": "/home/devcxl/Projects/computer-use/bin/computer-use",
+      "args": ["mcp", "-coord-scale", "grid_1000", "-max-dim", "896"],
+      "env": { "DISPLAY": ":0" }
+    }
+  }
+}
+```
+
+Claude Code CLI：
+
+```bash
+claude mcp add computer-use -e DISPLAY=:0 -- \
+  /home/devcxl/Projects/computer-use/bin/computer-use mcp -coord-scale grid_1000 -max-dim 896
+```
+
+### 暴露的工具
+
+| 工具 | 用途 |
+|---|---|
+| `desktop_windows` | 通过 X11/EWMH 枚举窗口（含最小化），支持按应用名/标题查询 |
+| `desktop_state` | 获取当前屏幕状态；支持局部 `zoom_*` / `crop_*`，按需返回 `ocr` / `marks` / `ui_elements` / `clipboard` |
+| `desktop_action` | 执行单步动作：`click`、`type`、`key`、`scroll`、`activate`、`click_text`、`click_near`、`wait_for_text` 等 |
+| `desktop_sequence` | 一次提交 1~20 个连续动作，推荐用于「唤出应用 → 输入 → 提交」等确定性流程 |
+
+### 常用语义动作示例
+
+```json
+{
+  "steps": [
+    { "type": "activate", "app": "wechat" },
+    { "type": "click_text", "text": "文件传输助手" },
+    { "type": "type", "text": "你好" },
+    { "type": "key", "key": "enter" },
+    { "type": "wait_for_change" }
+  ],
+  "step_delay_ms": 120
+}
+```
+
+- 无文字开关/图标可贴近标签定位：`{"type":"click_near","anchor":"无限配额","direction":"right","kind":"control"}`
+- 关键提交步骤可加 `expect_change: true`，若点击未命中会自动中止，避免误操作。
+- 点击返回 `unchanged` 且带 `nearby_targets` 时，下一轮直接用对应 `mark_id` 点击。
+
+### 常用 MCP 启动参数
+
+| Flag | 默认值 | 说明 |
+|---|---|---|
+| `-coord-scale` | `grid_1000` | 坐标体系：`grid_1000` / `pixel` / `normalized_1` |
+| `-max-dim` | `896` | 返回截图长边上限（控制图片 token） |
+| `-jpeg-quality` | `68` | JPEG 压缩质量 |
+| `-no-ocr` / `-no-ui-det` / `-no-a11y` | `false` | 按需关闭 OCR / 图标检测 / 无障碍树 |
+| `-ocr-cuda` | `true` | 优先 CUDA，不可用时自动回退 CPU |
+| `-ocr-model-dir` | `~/.cache/computer-use/ocr` | 内嵌模型目录（可用 `CU_OCR_MODEL_DIR` 覆盖） |
+| `-hotkey` | `super+f12` | 全局急停热键 |
+| `-log-dir` | 空 | 指定后记录 MCP 调用到 `session.jsonl` |
+
+完整参数与返回字段见 [docs/guide/mcp.md](./docs/guide/mcp.md)。
+
+## 独立 VLM 模式
+
+配置 `CU_BASE_URL`、`CU_API_KEY`、`CU_MODEL`、`CU_COORD_SCALE` 后执行 `./bin/computer-use run "<任务>"`，即可用云端 OpenAI 兼容多模态模型驱动本地桌面。支持阿里云百炼、Gemini、OpenRouter、vLLM / llama.cpp 本地服务等，示例与参数见 [docs/guide/configuration.md](./docs/guide/configuration.md)。
+
 ## 安全急停
 
-运行期间随时可通过以下方式在 30ms 内中止并自动释放按键：
+运行期间可通过以下方式在 30ms 内中止并释放按键：
 
-- 全局急停热键：默认 **`Super+F12`**（支持 `-hotkey` / `CU_HOTKEY` 自定义，穿透菜单与全屏 Grab）
-- 鼠标左上角 Fail-safe：将鼠标指针移至主屏左上角 **`(0..5, 0..5)`**
+- 全局急停热键：默认 **`Super+F12`**（支持 `-hotkey` / `CU_HOTKEY` 自定义）
+- 鼠标左上角 Fail-safe：将指针移至主屏左上角 **`(0..5, 0..5)`**
 - 终端中断：`Ctrl+C`
+- MCP 模式下急停后进入永久熔断态，需人工重启/重连 MCP 服务恢复
+
+详见 [docs/guide/safety.md](./docs/guide/safety.md)。
+
+## 文档导航
+
+- 完整设计稿：[DESIGN.md](./DESIGN.md)
+- 使用指南：[docs/guide/getting-started.md](./docs/guide/getting-started.md)
+- MCP 模式接入指南：[docs/guide/mcp.md](./docs/guide/mcp.md)
+- 配置指南：[docs/guide/configuration.md](./docs/guide/configuration.md)
+- 安全护栏与急停：[docs/guide/safety.md](./docs/guide/safety.md)
+- 架构与实现原理：[docs/guide/architecture.md](./docs/guide/architecture.md)
+- 性能分析：[docs/guide/performance.md](./docs/guide/performance.md)
+- 语义定位方案：[docs/guide/semantic-locate.md](./docs/guide/semantic-locate.md)
+
+本地预览 VitePress 文档站点：
+
+```bash
+cd docs
+pnpm install
+pnpm run dev
+```
+
+## 开发与 CI
+
+- push / PR 自动运行 CI：`go vet`、`go test -race`、CGO/静态构建、Arch 打包与 VitePress 构建。
+- 推送 `v*` tag 自动生成 Draft Release（含二进制、Arch 包与 SHA256 校验和）。
+- 文档站点由 `.github/workflows/deploy-docs.yml` 自动部署到 GitHub Pages。
