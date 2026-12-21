@@ -3,39 +3,58 @@ import { defineConfig } from 'vitepress'
 export default defineConfig({
   lang: 'zh-CN',
   title: 'computer-use',
-  description: '轻量级 Linux X11 桌面自动化与 MCP Server（Go + MIT-SHM + 内嵌 ONNX OCR/图标检测 + AT-SPI2）',
+  description: '让 AI 帮你操作 Linux X11 桌面：轻量级桌面自动化工具与 MCP Server',
+
   base: process.env.VITEPRESS_BASE || '/',
   lastUpdated: true,
 
   themeConfig: {
     nav: [
       { text: '首页', link: '/' },
-      { text: '使用指南', link: '/guide/getting-started' },
-      { text: 'MCP 接入', link: '/guide/mcp' },
-      { text: '配置指南', link: '/guide/configuration' },
-      { text: '安全机制', link: '/guide/safety' },
-      { text: '架构设计', link: '/guide/architecture' }
-    ],
-
-    sidebar: [
+      { text: '快速开始', link: '/user/getting-started' },
+      { text: '使用示例', link: '/user/usage' },
+      { text: '接入 AI', link: '/user/mcp' },
+      { text: '安全', link: '/user/safety' },
       {
-        text: '入门与使用',
+        text: '参考',
         items: [
-          { text: '快速开始与使用指南', link: '/guide/getting-started' },
-          { text: 'MCP 模式（外部 Agent 接入）', link: '/guide/mcp' },
-          { text: '配置指南（云端 VLM / 参数）', link: '/guide/configuration' }
-        ]
-      },
-      {
-        text: '核心机制',
-        items: [
-          { text: '安全护栏与急停', link: '/guide/safety' },
-          { text: '架构与实现原理', link: '/guide/architecture' },
-          { text: 'MCP 调用性能分析与加速优化', link: '/guide/performance' },
-          { text: '语义定位、图标检测与 AT-SPI2', link: '/guide/semantic-locate' }
+          { text: '配置与参数', link: '/user/configuration' },
+          { text: '名词解释', link: '/user/glossary' },
+          { text: 'MCP 参数与工具参考', link: '/dev/reference' },
+          { text: '架构与原理', link: '/dev/architecture' },
+          { text: '语义定位与图标检测', link: '/dev/semantic-locate' },
+          { text: '性能分析与优化', link: '/dev/performance' }
         ]
       }
     ],
+
+    sidebar: {
+      '/user/': [
+        {
+          text: '指南',
+          items: [
+            { text: '快速开始', link: '/user/getting-started' },
+            { text: '使用示例', link: '/user/usage' },
+            { text: '接入 AI 客户端（MCP）', link: '/user/mcp' },
+            { text: '配置与参数', link: '/user/configuration' },
+            { text: '安全与急停', link: '/user/safety' },
+            { text: '名词解释', link: '/user/glossary' }
+          ]
+        }
+      ],
+      '/dev/': [
+        {
+          text: '技术参考',
+          items: [
+            { text: '文档总览', link: '/dev/' },
+            { text: 'MCP 参数与工具参考', link: '/dev/reference' },
+            { text: '架构与原理', link: '/dev/architecture' },
+            { text: '语义定位与图标检测', link: '/dev/semantic-locate' },
+            { text: '性能分析与优化', link: '/dev/performance' }
+          ]
+        }
+      ]
+    },
 
     socialLinks: [
       { icon: 'github', link: 'https://github.com/devcxl/computer-use' }

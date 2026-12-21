@@ -3,29 +3,41 @@ layout: home
 
 hero:
   name: "computer-use"
-  text: "轻量级 Linux X11 桌面自动化"
-  tagline: Go 单二进制 MCP Server · MIT-SHM 极速截屏 · 内嵌 ONNX PP-OCRv4 & OmniParser 图标检测 · AT-SPI2 无障碍树
+  text: "让 AI 帮你操作 Linux 桌面"
+  tagline: "说一句话，AI 帮你打开应用、点击按钮、输入文字。基于 Go 单二进制，支持接入 Claude Code / OpenCode / Cursor 等 AI 客户端，也可独立接云端大模型。"
   actions:
     - theme: brand
-      text: 快速开始
-      link: /guide/getting-started
+      text: 三步上手
+      link: /user/getting-started
     - theme: alt
-      text: MCP 外部 Agent 接入
-      link: /guide/mcp
+      text: 使用示例
+      link: /user/usage
     - theme: alt
-      text: 配置指南
-      link: /guide/configuration
-    - theme: alt
-      text: 架构设计
-      link: /guide/architecture
+      text: 接入 AI 客户端
+      link: /user/mcp
 
 features:
-  - title: 零侧车内嵌 AI 定位
-    details: 进程内直连系统 ONNX Runtime（优先 CUDA 自动回退 CPU），内置 PP-OCRv4 中文识别 + OmniParser 图标/开关检测 + Linux AT-SPI2 无障碍树，支持 click_text、click_near 与 Set-of-Mark（mark_id）零误差点击；同时保留 CGO_ENABLED=0 静态构建。
-  - title: 原生 X11 MIT-SHM + 终端特判
-    details: 通过纯 Go xgb 直连 X Server，MIT-SHM 共享内存零拷贝截屏、EWMH 窗口枚举/唤起与 XTEST 批量鼠键注入；内置 xsel 剪贴板读取与终端 Ctrl+Shift+V 自动切换。
-  - title: 高内聚 MCP 工具与防错机制
-    details: 仅暴露 4 个工具（desktop_windows / state / action / sequence），支持批量动作、局部指纹防过期校验（stale_target）、点空安全纠偏（nearby_targets）与双阶段自适应帧差等待。
-  - title: 双保险急停、接管让权与规则门控
-    details: 30ms QueryKeymap 急停热键（默认 Super+F12，穿透菜单/全屏 Grab）+ 左上角 Fail-safe 永久熔断；用户物理动鼠标即柔和让权（user_takeover）；黑名单热键、危险区与破坏性按钮关键词确认。
+  - title: 看得懂屏幕上的中文和按钮
+    details: 内置中文文字识别、图标/开关检测与 Linux 无障碍树，AI 可以直接"点文字"和"点按钮"，不用盲猜坐标，操作更稳。
+  - title: 说句话就能用，无需写脚本
+    details: 在 AI 客户端里接上 MCP 服务，像使唤助手一样说出目标即可；也可以在命令行用 run 模式直接让云端大模型执行任务。
+  - title: 随时能喊停，危险操作先确认
+    details: 按 Super+F12 或把鼠标甩到屏幕左上角立刻停止；你动鼠标会自动接管；删除、支付等危险按钮默认先确认。
+  - title: 快、轻、本地优先
+    details: 单个 Go 二进制，无 Python、无常驻侧车进程；截屏与文字/图标识别都在本机完成，只有截图会发送给你选择的模型。
 ---
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [快速开始](/user/getting-started) | 安装、三步上手、怎么喊停、常见问题 |
+| [使用示例](/user/usage) | 怎么对 AI 提要求、常见任务示例 |
+| [接入 AI 客户端（MCP）](/user/mcp) | 客户端配置与本地模型初始化 |
+| [配置与参数](/user/configuration) | 环境变量、坐标标尺、云端模型端点 |
+| [安全与急停](/user/safety) | 急停、接管让权与危险操作确认 |
+| [名词解释](/user/glossary) | MCP、OCR、坐标标尺等术语解释 |
+| [MCP 参数与工具参考](/dev/reference) | 全部启动参数、工具入参与返回字段、子命令参数 |
+| [架构与原理](/dev/architecture) | 总体架构、数据流与关键实现 |
+| [语义定位与图标检测](/dev/semantic-locate) | OCR、图标检测、AT-SPI2 与 Set-of-Mark 设计 |
+| [性能分析与优化](/dev/performance) | 真实任务日志的瓶颈结论与优化项 |

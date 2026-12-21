@@ -1,11 +1,11 @@
-# MCP 模式接入指南（外部 Agent 调用）
+# MCP 参数与工具参考
 
-通过 `computer-use mcp` 子命令，你可以将本地 Linux X11 桌面控制能力以标准 **MCP（Model Context Protocol）`stdio` Server** 暴露给任意支持 MCP 的外部 Agent（如 Claude Code、Antigravity、Cursor、Claude Desktop、OpenCode 等），由外部模型（如 DeepSeek V4.1 Flash、Claude、Gemini 等）直接协同代码/终端与桌面 GUI 操作。
+启动参数、子命令参数、MCP 工具入参与返回字段、内置运行时默认值。
 
-## 1. 启动参数一览
+## 1. MCP 启动参数一览
 
 ```bash
-./bin/computer-use mcp [flags]
+computer-use mcp [flags]
 ```
 
 | Flag | 默认值 | 说明 |
@@ -32,54 +32,7 @@
 | `-auto-deny-high` | `false` | 设为 `true` 时彻底禁止危险区动作，即使传 `confirm_danger_zone: true` 也不放行 |
 | `-log-dir` | 空（不落盘） | 传入目录路径时将每次 MCP 调用记录至 `session.jsonl`（权限 `0700`/`0600`） |
 
-## 2. 外部 Agent 配置示例
-
-### 通用 `mcp.json`（Antigravity / Cursor / Claude Desktop / OpenCode 等）
-
-内置默认值已针对 1080p/2K 桌面与外部多模态 Agent 调优，通常**无需传任何额外 flag**：
-
-```json
-{
-  "mcpServers": {
-    "computer-use": {
-      "command": "/home/devcxl/Projects/computer-use/bin/computer-use",
-      "args": ["mcp"],
-      "env": {
-        "DISPLAY": ":0"
-      }
-    }
-  }
-}
-```
-
-### Claude Code CLI
-
-```bash
-claude mcp add computer-use \
-  -e DISPLAY=:0 \
-  -- /home/devcxl/Projects/computer-use/bin/computer-use mcp
-```
-
-### 一步启用内嵌中文 OCR 与图标检测（强烈推荐）
-
-只需运行一次模型初始化（PP-OCRv4 约 15 MB + OmniParser `icon_detect.onnx` 约 11.6 MB，自动走 ModelScope / `hf-mirror` / HuggingFace），之后启动 `computer-use mcp` 会**零配置自动加载内嵌 OCR 与 UI 图标检测**（无需 Python 或额外常驻进程）：
-
-```bash
-./bin/computer-use ocr-init
-./bin/computer-use ocr-probe probe.jpg                     # 可选：实测中文 OCR
-./bin/computer-use ui-probe -out marked.png probe.jpg      # 可选：实测 OmniParser 图标/开关检测
-./bin/computer-use a11y-probe                              # 可选：检测本机 AT-SPI2 无障碍树状态
-```
-
-### 面向高速/通用多模态模型（如 DeepSeek V4.1 Flash）的定位优先级
-
-如果你发现模型点击小按钮或无文字图标容易偏移，推荐按以下顺序使用，无需改动代码：
-
-1. **优先语义动作**：带文字控件用 `click_text`，标签旁的开关/输入框/复制图标用 `click_near(anchor, direction, kind)`（零 `zoom`、零坐标估算）；
-2. **密排图标区用 `zoom` + `mark_id`**：调用 `desktop_state(zoom_x, zoom_y)` 会自动绘制 Set-of-Mark 编号 `[1][2][3]` 并返回精确 `marks`，下一轮直接传 `mark_id` 点击（无视网格估算误差）；
-3. **空白区或特殊场景再走网格/标尺**：按需在单次调用传 `grid: true`；若模型更擅长像素坐标，可在配置里切换 `"-coord-scale", "pixel"`。
-
-## 3. 暴露的 MCP 工具说明
+## 2. 暴露的 MCP 工具说明
 
 为尽量节省外部 Agent 上下文窗口与模型回合数，Server 暴露 **4 个高内聚工具**（**刻意不提供解锁急停的工具**）：
 
@@ -106,16 +59,94 @@ claude mcp add computer-use \
 - **点空安全纠偏（`nearby_targets`）**：若点击返回 `outcome="unchanged"`，服务端不盲目乱点邻近像素，而是快速扫描点击点周边 ±130×90 px 内的控件并返回 `nearby_targets`（含 `mark_id` 与精确中心），下一轮直接按 `mark_id` 点中，无需额外 `zoom`。
 - 返回：`status`（`ok` / `blocked` / `needs_confirmation` / `loop_guard` / `not_found` / `ambiguous` / `stale_target` / `user_takeover` / `unchanged` / `halted`）、双阶段校验结果（`changed` / `unchanged` / `still_changing` / `waited` / `matched` / `timeout` / `takeover`）、可选 `ocr` / `nearby_targets`、最新窗口几何与动作后截图。
 
-## 4. MCP 模式安全、接管与急停熔断
+## 3. 子命令参数参考
 
-1. **串行防踩踏**：服务端对并发到达的 4 个 MCP 工具调用均通过 `execMu` 自动串行排队，避免鼠标与 `xsel` 剪贴板冲突。
-2. **永久急停熔断（Latch）**：
-   - 人工按下 `Super+F12` 或将鼠标甩至主屏左上角 `(0..5, 0..5)` → 30ms 内立即打断正在执行的动作并释放全部修饰键/鼠标键；
-   - **MCP Server 进程不退出**（避免部分客户端自动重启继续乱点），而是进入永久 `halted = true` 熔断态，拒绝一切后续 `desktop_action` 与 `desktop_sequence`（返回 `isError: true`），必须由人工重启/重连 MCP 服务才能恢复。
-3. **物理鼠标接管让权（`user_takeover`）**：
-   - 序列步间或 `wait_for_change` / `expect_change` 等待期间，用户物理拖动鼠标超过 `-takeover-thresh`（默认 `60 px`）即柔和中止剩余步骤并返回 `status: "user_takeover"`，不锁死会话。
-4. **规则门控、局部防过期与防空转**：
-   - 黑名单热键（`alt+f4`、`ctrl+alt+delete`、`super+l`、急停热键等）永远 `blocked`，传 `confirm_danger_zone=true` 也无法绕过；
-   - 危险区域（顶部系统面板）与高危破坏性按钮关键词（如「彻底删除」「确认支付」）默认返回 `needs_confirmation`；
-   - `mark_id` 点击前校验 `window_id` 与 `16×16` 局部指纹，页面突变时拒绝误点并返回 `stale_target`；
-   - 连续 2 次 `unchanged` 自动返回纠偏 `hint`，连续 4 次相同位置无效点击触发 `loop_guard` 软拦截。
+### `computer-use ocr-init`
+
+一次性下载内嵌 PP-OCRv4 与 OmniParser `icon_detect.onnx` 模型（自动多镜像回退）：
+
+| Flag | 默认值 | 说明 |
+|---|---|---|
+| `-dir` | `$CU_OCR_MODEL_DIR` 或 `~/.cache/computer-use/ocr` | 模型保存目录 |
+| `-force` | `false` | 强制重新下载覆盖已有文件 |
+| `-skip-ui` | `false` | 跳过 `icon_detect.onnx`，仅下载 PP-OCRv4 OCR 模型 |
+
+### `computer-use ocr-probe <image>`
+
+对本地图片实测内嵌 PP-OCRv4 推理后端（CUDA/CPU）、耗时与中英文识别结果：
+
+| Flag | 默认值 | 说明 |
+|---|---|---|
+| `-dir` | `$CU_OCR_MODEL_DIR` 或默认缓存目录 | 模型目录 |
+| `-cuda` | `true` | 优先尝试 CUDA，失败自动静默回退 CPU |
+| `-min-score` | `0.60` | 最低识别置信度阈值 |
+| `-limit-side` | `1280` | 检测缩放长边上限（传 `0` 保持原生分辨率） |
+
+### `computer-use ui-probe <image>`
+
+对本地图片实测内嵌 OmniParser `icon_detect.onnx` 图标/开关/按钮检测：
+
+| Flag | 默认值 | 说明 |
+|---|---|---|
+| `-dir` | `$CU_OCR_MODEL_DIR` 或默认缓存目录 | 模型目录 |
+| `-cuda` | `true` | 优先尝试 CUDA，失败静默回退 CPU |
+| `-conf` | `0.25` | 最低检测置信度阈值 |
+| `-out` | 空 | 可选输出路径，保存绘制 `[1][2][3]` Set-of-Mark 编号的预览 PNG |
+
+### `computer-use a11y-probe`
+
+只读探测本机 AT-SPI2 状态并枚举当前活动窗口的可交互无障碍控件（`role / checked / value / box`）：
+
+| Flag | 默认值 | 说明 |
+|---|---|---|
+| `-display` | `$DISPLAY` | 指定 X11 Display |
+| `-enable` | `false` | 查询前通过 D-Bus 设置 `org.a11y.Status.IsEnabled=true` |
+
+### `computer-use probe`
+
+| Flag | 默认值 | 说明 |
+|---|---|---|
+| `-display` | `$DISPLAY` | 指定 X11 Display |
+| `-out` | `probe.jpg` | 截图输出文件路径 |
+| `-max-dim` | `1280` | 缩放长边上限 |
+| `-format` | `jpeg` | 输出格式（`jpeg` / `png`） |
+| `-skip-clipboard` | `false` | 跳过 `xsel` 剪贴板读写恢复测试 |
+
+### `computer-use smoke`
+
+| Flag | 默认值 | 说明 |
+|---|---|---|
+| `-display` | `$DISPLAY` | 指定 X11 Display |
+| `-log-dir` | `./sessions/smoke-<timestamp>` | 冒烟日志目录 |
+| `-hotkey` | `$CU_HOTKEY` 或 `super+f12` | 急停热键 |
+| `-keep-terminal` | `false` | 测试结束后保留打开的终端窗口 |
+
+### `computer-use run`
+
+```bash
+computer-use run [flags] "<任务描述>"
+```
+
+| Flag | 默认值 | 说明 |
+|---|---|---|
+| `-display` | `$DISPLAY` | 指定 X11 Display |
+| `-base-url` | `$CU_BASE_URL` | 覆盖 API Base URL |
+| `-model` | `$CU_MODEL` | 覆盖模型名称 |
+| `-coord-scale` | `$CU_COORD_SCALE` 或 `normalized_1` | 模型坐标标尺 |
+| `-image-format` | `$CU_IMAGE_FORMAT` 或 `jpeg` | 截图编码格式（`jpeg` / `png`） |
+| `-max-steps` | `30` | 单次任务最大步数上限 |
+| `-log-dir` | `./sessions/run-<timestamp>` | 会话审计日志与截图落盘目录 |
+| `-hotkey` | `$CU_HOTKEY` 或 `super+f12` | 全局急停热键 |
+| `-auto-deny-high` | `false` | 设为 `true` 时，高风险动作直接拦截，不等待人工确认 |
+
+## 4. 默认运行时参数（内置调优值）
+
+- **截图缩放与压缩**：
+  - `mcp` 模式：长边 `1024px`、JPEG Quality `75`（`zoom` 放大图上限 `896px`，最多 3×），兼顾 2K 屏小字清晰度与视觉 Token 成本；
+  - `run` 模式：长边 `1280px`、JPEG Quality `85`。
+- **内嵌 ONNX 感知**：
+  - PP-OCRv4：默认 `DetLimitSide=1280`（宽屏 `click_text` 未命中时自动 `1600` 重试一次；`zoom`/`crop` 走原生分辨率，`<480px` 小图自动 1.5× 放大），`MinScore=0.60`，帧差缓存阈值 `0.1%` / TTL `30s`；
+  - OmniParser `icon_detect.onnx`：640×640 RGB letterbox，`ConfThresh=0.25`、`IOUThresh=0.45`，过滤面积 `>25%` 的大容器框，同样具备帧差缓存。
+- **AT-SPI2 遍历预算**：单次查询超时 `250ms`、最多遍历 `500` 节点 / 深度 `20` / 返回 `120` 个可见交互控件，绝不卡死在超大网页 DOM 中。
+- **自适应双阶段等待（`Waiter`）**：普通动作首等 `60ms`（`double_click`/`enter`/`drag` 首等 `180ms`），每 `40ms` 轮询帧差；`type` / 普通 `key` / `scroll` 等快速动作只需 1 次稳定采样且上限 `600ms`，其余动作连续 2 次变化 `< 0.1%` 判定稳定，最大等待 `1200ms`。
+- **滑动窗口记忆（`run` 模式）**：向 VLM 传递最近 `10` 步紧凑文本轨迹 + 仅最新 1 张截图；自动降级不支持 `json_object` 的端点，429/5xx 指数退避重试最多 2 次。

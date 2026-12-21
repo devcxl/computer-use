@@ -1,8 +1,55 @@
 # computer-use
 
-轻量级 Linux X11 桌面自动化工具与 MCP Server：Go 单二进制 + 内嵌 ONNX Runtime（PP-OCRv4 中文 OCR / OmniParser 图标检测 / AT-SPI2 无障碍，支持零 CGO 静态构建），面向 Manjaro + Xfce + X11，可接入外部 MCP Agent 或独立运行云端 OpenAI 兼容 VLM。
+让 AI 帮你操作 Linux 桌面：说一句话，AI 就能打开应用、点击按钮、输入文字。它本身不聊天，而是给 Claude Code、OpenCode、Cursor 这类 AI 工具加上「眼睛和手」；也可以在命令行直接接上云端大模型执行任务。
 
-## 特性
+面向 **Manjaro / Arch + Xfce + X11**（暂不支持 Wayland）。
+
+## 三步上手
+
+```bash
+# 1. 安装系统依赖（onnxruntime-cpu 有 NVIDIA 显卡可换 onnxruntime-cuda）
+sudo pacman -S xsel xorg-xrandr onnxruntime-cpu
+
+# 2. 从 Releases 安装 Arch 包，或下载单文件二进制后放到 PATH 中
+sudo pacman -U computer-use-0.1.0-1-x86_64.pkg.tar.zst
+
+# 3. 下载本地识别模型（约 27 MB，只需一次）
+computer-use ocr-init
+```
+
+然后在你常用的 AI 客户端里登记 MCP 服务（以通用 `mcp.json` 为例，路径按实际位置修改）：
+
+```json
+{
+  "mcpServers": {
+    "computer-use": {
+      "command": "/usr/bin/computer-use",
+      "args": ["mcp"],
+      "env": { "DISPLAY": ":0" }
+    }
+  }
+}
+```
+
+重启客户端后直接说：「用 computer-use 打开系统设置，看看当前显示分辨率是多少。」
+
+> **怎么喊停**：按 `Super+F12`、把鼠标甩到屏幕左上角，或在终端按 `Ctrl+C`。你移动鼠标时工具也会自动让权。
+
+## 文档
+
+- [快速开始](./docs/user/getting-started.md)：三步上手、怎么喊停、常见问题
+- [使用示例](./docs/user/usage.md)：怎么对 AI 提要求、常见任务示例
+- [接入 AI 客户端（MCP）](./docs/user/mcp.md)：客户端配置与模型初始化
+- [配置与参数](./docs/user/configuration.md)：常用环境变量、坐标标尺、云端模型端点
+- [安全与急停](./docs/user/safety.md)：急停、接管让权与危险操作确认
+- [名词解释](./docs/user/glossary.md)：MCP、OCR、坐标标尺等术语解释
+- [MCP 参数与工具参考](./docs/dev/reference.md)：全部启动参数、工具入参与返回字段、子命令参数
+- [架构与原理](./docs/dev/architecture.md)
+- [语义定位与图标检测](./docs/dev/semantic-locate.md)
+- [性能分析与优化](./docs/dev/performance.md)
+- 完整设计稿：[DESIGN.md](./DESIGN.md)
+
+## 技术特性
 
 - **开箱即用的 MCP Server**：通过标准 MCP（stdio）暴露 4 个高内聚工具，兼容 Claude Code、Cursor、OpenCode 等客户端。
 - **内置语义定位**：本地 OCR、AT-SPI2 无障碍树与图标检测，支持 `click_text` / `click_near` / `wait_for_text` / Set-of-Mark `mark_id`，大幅减少模型看图回合。
@@ -10,9 +57,9 @@
 - **双阶段生效校验**：动作后按帧差确认界面是否变化，点空时返回 `nearby_targets` 辅助纠偏。
 - **可审计**：支持 MCP 调用日志 `session.jsonl`，`run` / `smoke` 自动保存每步截图与决策记录。
 
-## 安装
+## 安装与构建
 
-### Arch Linux / Manjaro（推荐）
+### Arch Linux / Manjaro
 
 ```bash
 # 方式一：使用 Release 中的 Arch 包
@@ -44,7 +91,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/computer-use ./cmd/comp
 | `computer-use_v<ver>_linux_amd64_static` | 静态便携版（无内嵌 OCR） |
 | `computer-use_v<ver>_linux_arm64` | ARM64 静态版 |
 
-## 快速上手
+## 验证与命令行用法
 
 ```bash
 # 1. 环境探针：只读验证截屏、活动窗口与 xsel 剪贴板
@@ -72,28 +119,7 @@ export CU_COORD_SCALE="grid_1000"
 ./bin/computer-use run "打开系统设置并查看显示分辨率"
 ```
 
-## MCP 方式使用
-
-### 客户端配置示例
-
-```json
-{
-  "mcpServers": {
-    "computer-use": {
-      "command": "/home/devcxl/Projects/computer-use/bin/computer-use",
-      "args": ["mcp"],
-      "env": { "DISPLAY": ":0" }
-    }
-  }
-}
-```
-
-Claude Code CLI：
-
-```bash
-claude mcp add computer-use -e DISPLAY=:0 -- \
-  /home/devcxl/Projects/computer-use/bin/computer-use mcp
-```
+## MCP 工具与参数
 
 ### 暴露的工具
 
@@ -139,11 +165,11 @@ claude mcp add computer-use -e DISPLAY=:0 -- \
 | `-hotkey` | `super+f12` | 全局急停热键 |
 | `-log-dir` | 空 | 指定后记录 MCP 调用到 `session.jsonl` |
 
-完整参数与返回字段见 [docs/guide/mcp.md](./docs/guide/mcp.md)。
+完整参数、工具入参与返回字段见 [MCP 参数与工具参考](./docs/dev/reference.md)。
 
 ## 独立 VLM 模式
 
-配置 `CU_BASE_URL`、`CU_API_KEY`、`CU_MODEL`、`CU_COORD_SCALE` 后执行 `./bin/computer-use run "<任务>"`，即可用云端 OpenAI 兼容多模态模型驱动本地桌面。支持阿里云百炼、Gemini、OpenRouter、vLLM / llama.cpp 本地服务等，示例与参数见 [docs/guide/configuration.md](./docs/guide/configuration.md)。
+配置 `CU_BASE_URL`、`CU_API_KEY`、`CU_MODEL`、`CU_COORD_SCALE` 后执行 `./bin/computer-use run "<任务>"`，即可用云端 OpenAI 兼容多模态模型驱动本地桌面。支持阿里云百炼、Gemini、OpenRouter、vLLM / llama.cpp 本地服务等，示例与参数见 [配置与参数](./docs/user/configuration.md)。
 
 ## 安全护栏与急停
 
@@ -153,20 +179,9 @@ claude mcp add computer-use -e DISPLAY=:0 -- \
 - **物理鼠标接管让权**：序列执行/等待期间人手拖动鼠标超过 `60 px`，自动中止剩余步骤并返回 `user_takeover`（不锁死会话）。
 - **规则门控与防过期**：黑名单热键永久拦截；顶部危险区与破坏性按钮关键词（如「彻底删除」「确认支付」）默认需人工确认；`mark_id` 点击前校验 `16×16` 局部指纹防止页面变化后误点（`stale_target`）。
 
-详见 [docs/guide/safety.md](./docs/guide/safety.md)。
+详见 [安全与急停](./docs/user/safety.md)。
 
-## 文档导航
-
-- 完整设计稿：[DESIGN.md](./DESIGN.md)
-- 使用指南：[docs/guide/getting-started.md](./docs/guide/getting-started.md)
-- MCP 模式接入指南：[docs/guide/mcp.md](./docs/guide/mcp.md)
-- 配置指南：[docs/guide/configuration.md](./docs/guide/configuration.md)
-- 安全护栏与急停：[docs/guide/safety.md](./docs/guide/safety.md)
-- 架构与实现原理：[docs/guide/architecture.md](./docs/guide/architecture.md)
-- 性能分析：[docs/guide/performance.md](./docs/guide/performance.md)
-- 语义定位方案：[docs/guide/semantic-locate.md](./docs/guide/semantic-locate.md)
-
-本地预览 VitePress 文档站点：
+## 本地预览文档
 
 ```bash
 cd docs
