@@ -123,17 +123,17 @@ func DrawCoordGrid(src *image.RGBA, xMin, yMin, xMax, yMax float64, divisions in
 	return dst
 }
 
-// OverlayMark describes one numbered Set-of-Mark box to draw on a screenshot copy.
-type OverlayMark struct {
+// OverlayBadge describes one numbered Set-of-Mark box to draw on a screenshot copy.
+type OverlayBadge struct {
 	ID   int
 	Kind string // "a11y", "text", "icon", "control"
 	Box  image.Rectangle
 }
 
-// DrawMarks returns a copy of src annotated with color-coded outlines and non-overlapping
+// DrawTargets returns a copy of src annotated with color-coded outlines and non-overlapping
 // numbered badges ([1], [2], ...) so VLMs can select small icons/switches by ID instead of
 // estimating pixel coordinates visually.
-func DrawMarks(src *image.RGBA, marks []OverlayMark) *image.RGBA {
+func DrawTargets(src *image.RGBA, marks []OverlayBadge) *image.RGBA {
 	if src == nil {
 		return nil
 	}

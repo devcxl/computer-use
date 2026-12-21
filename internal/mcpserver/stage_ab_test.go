@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"computer-use/internal/imageutil"
 	"context"
 	"image"
 	"image/color"
@@ -8,8 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"computer-use/internal/agent"
 	"computer-use/internal/ocr"
-	"computer-use/internal/runtime"
 	"computer-use/internal/uidet"
 	"computer-use/internal/x11"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -104,7 +105,7 @@ func TestClickNearWithUIDetectorAndHighRiskSafetyConfirm(t *testing.T) {
 		t.Fatalf("expected 1 click, got %d", len(fi.clicks))
 	}
 	// Strip starts at x=282, y=460; control center is (282+62, 460+39) = (344, 499)
-	if absInt(fi.clicks[0][0]-344) > 3 || absInt(fi.clicks[0][1]-499) > 3 {
+	if imageutil.AbsInt(fi.clicks[0][0]-344) > 3 || imageutil.AbsInt(fi.clicks[0][1]-499) > 3 {
 		t.Fatalf("click_near missed switch center ~(344,499): got (%d,%d)", fi.clicks[0][0], fi.clicks[0][1])
 	}
 
@@ -349,7 +350,7 @@ func TestUserTakeoverAndExpectChangeAndWaitForChange(t *testing.T) {
 		desk.frame = solidRGBA(400, 400, color.RGBA{30, 180, 90, 255})
 		desk.mu.Unlock()
 	}()
-	waiter := runtime.NewWaiter(runtime.DefaultWaitConfig())
+	waiter := agent.NewWaiter(agent.DefaultWaitConfig())
 	_ = waiter
 	res3, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name: "desktop_action",

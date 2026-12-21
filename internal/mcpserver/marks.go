@@ -6,15 +6,16 @@ import (
 	"image"
 	"math"
 	"sort"
-	"strings"
 
+	"computer-use/internal/imageutil"
+	"computer-use/internal/uidet"
 	"computer-use/internal/x11"
 	"golang.org/x/image/draw"
 )
 
-// uiMarkEntry describes one clickable/inspectable target (from AT-SPI2, OCR, OmniParser, or visual detection)
+// uiTarget describes one clickable/inspectable target (from AT-SPI2, OCR, OmniParser, or visual detection)
 // projected into coord_scale with a short integer ID for direct mark_id clicking.
-type uiMarkEntry struct {
+type uiTarget struct {
 	ID      int              `json:"id"`
 	Kind    string           `json:"kind"` // "a11y" | "text" | "icon" | "control"
 	Role    string           `json:"role,omitempty"`
@@ -28,8 +29,8 @@ type uiMarkEntry struct {
 
 const patchGridSize = 16
 
-type cachedMark struct {
-	entry     uiMarkEntry
+type cachedTarget struct {
+	entry     uiTarget
 	nx        float64
 	ny        float64
 	windowID  uint32
@@ -38,7 +39,7 @@ type cachedMark struct {
 	patch     [patchGridSize * patchGridSize * 3]uint8
 }
 
-type rawMark struct {
+type rawTarget struct {
 	kind    string
 	role    string
 	text    string
@@ -95,9 +96,9 @@ func samplePatchRect(frame *image.RGBA, r image.Rectangle) [patchGridSize * patc
 	return out
 }
 
-// isMarkStale verifies whether the active window switched or the local pixel patch around cm
+// isTargetStale verifies whether the active window switched or the local pixel patch around cm
 // changed significantly since cm was created (ignoring unrelated clock ticks/cursor blinks).
-func isMarkStale(frame *image.RGBA, win x11.WindowInfo, cm cachedMark) (bool, string) {
+func isTargetStale(frame *image.RGBA, win x11.WindowInfo, cm cachedTarget) (bool, string) {
 	if cm.windowID != 0 && win.ID != 0 && win.ID != cm.windowID {
 		return true, fmt.Sprintf("active window changed (0x%x -> 0x%x) since mark_id %d was captured", cm.windowID, win.ID, cm.entry.ID)
 	}
@@ -114,9 +115,9 @@ func isMarkStale(frame *image.RGBA, win x11.WindowInfo, cm cachedMark) (bool, st
 	)
 	changed := 0
 	for i := 0; i < len(cur); i += 3 {
-		if absInt(int(cur[i+0])-int(cm.patch[i+0])) >= deltaThresh ||
-			absInt(int(cur[i+1])-int(cm.patch[i+1])) >= deltaThresh ||
-			absInt(int(cur[i+2])-int(cm.patch[i+2])) >= deltaThresh {
+		if imageutil.AbsInt(int(cur[i+0])-int(cm.patch[i+0])) >= deltaThresh ||
+			imageutil.AbsInt(int(cur[i+1])-int(cm.patch[i+1])) >= deltaThresh ||
+			imageutil.AbsInt(int(cur[i+2])-int(cm.patch[i+2])) >= deltaThresh {
 			changed++
 		}
 	}
@@ -127,10 +128,10 @@ func isMarkStale(frame *image.RGBA, win x11.WindowInfo, cm cachedMark) (bool, st
 	return false, ""
 }
 
-// buildRegionMarks fuses AT-SPI2 interactive controls, native-resolution OCR items, and UI icon/control
+// buildRegionTargets fuses AT-SPI2 interactive controls, native-resolution OCR items, and UI icon/control
 // detections (OmniParser ONNX when loaded, otherwise pure-Go visual detector) inside cropRect.
 // If focusPt is non-nil (in crop-relative coords), marks are ranked nearest-first; otherwise reading order.
-func (s *Server) buildRegionMarks(
+func (s *Server) buildRegionTargets(
 	ctx context.Context,
 	frame *image.RGBA,
 	cropRect image.Rectangle,
@@ -140,7 +141,7 @@ func (s *Server) buildRegionMarks(
 	existingOCR *ocrScanResult,
 	focusPt *image.Point,
 	maxMarks int,
-) ([]uiMarkEntry, []x11.OverlayMark, map[int]cachedMark) {
+) ([]uiTarget, []x11.OverlayBadge, map[int]cachedTarget) {
 	if frame == nil || cropRect.Empty() {
 		return nil, nil, nil
 	}
@@ -166,7 +167,7 @@ func (s *Server) buildRegionMarks(
 		mon.Y+offY+clamped.Dy(),
 	)
 
-	var combined []rawMark
+	var combined []rawTarget
 	var excludeBoxes []image.Rectangle
 
 	// Source 1: AT-SPI2 interactive controls overlapping this region.
@@ -183,7 +184,7 @@ func (s *Server) buildRegionMarks(
 				if cb.Dx()*cb.Dy() > (sub.Bounds().Dx()*sub.Bounds().Dy()*3)/5 {
 					continue
 				}
-				combined = append(combined, rawMark{
+				combined = append(combined, rawTarget{
 					kind:    "a11y",
 					role:    e.Role,
 					text:    e.Label(),
@@ -213,14 +214,14 @@ func (s *Server) buildRegionMarks(
 			if cb.Dx() < 4 || cb.Dy() < 4 {
 				continue
 			}
-			if idx := findOverlappingRawMark(combined, cb, 0.50); idx >= 0 {
+			if idx := findOverlappingRawTarget(combined, cb, 0.50); idx >= 0 {
 				if combined[idx].text == "" {
 					combined[idx].text = it.Text
 				}
 				excludeBoxes = append(excludeBoxes, cb)
 				continue
 			}
-			combined = append(combined, rawMark{
+			combined = append(combined, rawTarget{
 				kind:    "text",
 				text:    it.Text,
 				cropBox: cb,
@@ -238,10 +239,10 @@ func (s *Server) buildRegionMarks(
 				if cb.Dx() < 8 || cb.Dy() < 8 {
 					continue
 				}
-				if overlapsAnyRect(cb, excludeBoxes, 0.40) {
+				if imageutil.OverlapsAny(cb, excludeBoxes, 0.40) {
 					continue
 				}
-				combined = append(combined, rawMark{
+				combined = append(combined, rawTarget{
 					kind:    det.Kind,
 					cropBox: cb,
 				})
@@ -249,9 +250,9 @@ func (s *Server) buildRegionMarks(
 			}
 		}
 	} else {
-		visuals := x11.DetectVisualControls(sub, excludeBoxes, maxMarks)
+		visuals := uidet.DetectVisualControls(sub, excludeBoxes, maxMarks)
 		for _, vc := range visuals {
-			combined = append(combined, rawMark{
+			combined = append(combined, rawTarget{
 				kind:    vc.Kind,
 				cropBox: vc.Box,
 			})
@@ -289,7 +290,7 @@ func (s *Server) buildRegionMarks(
 		sort.SliceStable(combined, func(i, j int) bool {
 			a, b := combined[i].cropBox, combined[j].cropBox
 			tol := max(8, max(a.Dy(), b.Dy())/2)
-			if absInt(a.Min.Y-b.Min.Y) <= tol {
+			if imageutil.AbsInt(a.Min.Y-b.Min.Y) <= tol {
 				return a.Min.X < b.Min.X
 			}
 			return a.Min.Y < b.Min.Y
@@ -303,9 +304,9 @@ func (s *Server) buildRegionMarks(
 	fw := float64(max(1, b.Dx()-1))
 	fh := float64(max(1, b.Dy()-1))
 
-	entries := make([]uiMarkEntry, 0, len(combined))
-	overlays := make([]x11.OverlayMark, 0, len(combined))
-	cache := make(map[int]cachedMark, len(combined))
+	entries := make([]uiTarget, 0, len(combined))
+	overlays := make([]x11.OverlayBadge, 0, len(combined))
+	cache := make(map[int]cachedTarget, len(combined))
 
 	for i, rm := range combined {
 		id := i + 1
@@ -326,7 +327,7 @@ func (s *Server) buildRegionMarks(
 			boxMeta = *bm
 		}
 
-		entry := uiMarkEntry{
+		entry := uiTarget{
 			ID:      id,
 			Kind:    rm.kind,
 			Role:    rm.role,
@@ -343,12 +344,12 @@ func (s *Server) buildRegionMarks(
 		patch, patchRect, hasPatch := capturePatchFingerprint(frame, frameX, frameY)
 
 		entries = append(entries, entry)
-		overlays = append(overlays, x11.OverlayMark{
+		overlays = append(overlays, x11.OverlayBadge{
 			ID:   id,
 			Kind: rm.kind,
 			Box:  rm.cropBox,
 		})
-		cache[id] = cachedMark{
+		cache[id] = cachedTarget{
 			entry:     entry,
 			nx:        nx,
 			ny:        ny,
@@ -370,7 +371,7 @@ func (s *Server) buildWindowUIElements(
 	mon x11.Monitor,
 	win x11.WindowInfo,
 	encW, encH int,
-) ([]uiMarkEntry, map[int]cachedMark, error) {
+) ([]uiTarget, map[int]cachedTarget, error) {
 	if s.deps.A11y == nil {
 		return nil, nil, nil
 	}
@@ -384,8 +385,8 @@ func (s *Server) buildWindowUIElements(
 
 	fw := float64(max(1, mon.Width-1))
 	fh := float64(max(1, mon.Height-1))
-	entries := make([]uiMarkEntry, 0, len(elems))
-	cache := make(map[int]cachedMark, len(elems))
+	entries := make([]uiTarget, 0, len(elems))
+	cache := make(map[int]cachedTarget, len(elems))
 
 	for i, e := range elems {
 		id := i + 1
@@ -401,7 +402,7 @@ func (s *Server) buildWindowUIElements(
 		if bm != nil {
 			boxMeta = *bm
 		}
-		entry := uiMarkEntry{
+		entry := uiTarget{
 			ID:      id,
 			Kind:    "a11y",
 			Role:    e.Role,
@@ -423,7 +424,7 @@ func (s *Server) buildWindowUIElements(
 			patch, patchRect, hasPatch = capturePatchFingerprint(frame, frame.Bounds().Min.X+(cx-mon.X), frame.Bounds().Min.Y+(cy-mon.Y))
 		}
 		entries = append(entries, entry)
-		cache[id] = cachedMark{
+		cache[id] = cachedTarget{
 			entry:     entry,
 			nx:        nx,
 			ny:        ny,
@@ -445,7 +446,7 @@ func (s *Server) detectNearbyTargets(
 	mon x11.Monitor,
 	win x11.WindowInfo,
 	encW, encH int,
-) []uiMarkEntry {
+) []uiTarget {
 	if frame == nil {
 		return nil
 	}
@@ -461,22 +462,22 @@ func (s *Server) detectNearbyTargets(
 	}
 
 	focus := image.Pt(b.Min.X+clickMonX-patch.Min.X, b.Min.Y+clickMonY-patch.Min.Y)
-	entries, _, cache := s.buildRegionMarks(ctx, frame, patch, mon, win, encW, encH, nil, &focus, 8)
+	entries, _, cache := s.buildRegionTargets(ctx, frame, patch, mon, win, encW, encH, nil, &focus, 8)
 	if len(cache) > 0 {
-		s.lastMarks = cache
+		s.targets.SetAll(cache)
 	}
 	return entries
 }
 
-func scaleOverlayMarks(marks []x11.OverlayMark, srcW, srcH, dstW, dstH int) []x11.OverlayMark {
+func scaleOverlayBadges(marks []x11.OverlayBadge, srcW, srcH, dstW, dstH int) []x11.OverlayBadge {
 	if len(marks) == 0 || srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 {
 		return nil
 	}
 	sx := float64(dstW) / float64(srcW)
 	sy := float64(dstH) / float64(srcH)
-	out := make([]x11.OverlayMark, len(marks))
+	out := make([]x11.OverlayBadge, len(marks))
 	for i, m := range marks {
-		out[i] = x11.OverlayMark{
+		out[i] = x11.OverlayBadge{
 			ID:   m.ID,
 			Kind: m.Kind,
 			Box: image.Rect(
@@ -490,28 +491,7 @@ func scaleOverlayMarks(marks []x11.OverlayMark, srcW, srcH, dstW, dstH int) []x1
 	return out
 }
 
-func overlapsAnyRect(r image.Rectangle, list []image.Rectangle, minRatio float64) bool {
-	areaR := r.Dx() * r.Dy()
-	if areaR <= 0 {
-		return true
-	}
-	for _, o := range list {
-		if o.Empty() {
-			continue
-		}
-		inter := r.Intersect(o)
-		if inter.Empty() {
-			continue
-		}
-		denom := min(areaR, o.Dx()*o.Dy())
-		if denom > 0 && float64(inter.Dx()*inter.Dy())/float64(denom) >= minRatio {
-			return true
-		}
-	}
-	return false
-}
-
-func findOverlappingRawMark(list []rawMark, r image.Rectangle, minRatio float64) int {
+func findOverlappingRawTarget(list []rawTarget, r image.Rectangle, minRatio float64) int {
 	areaR := r.Dx() * r.Dy()
 	if areaR <= 0 {
 		return -1
@@ -542,19 +522,4 @@ func markPriority(kind string) int {
 
 func boxCenter(r image.Rectangle) image.Point {
 	return image.Pt((r.Min.X+r.Max.X)/2, (r.Min.Y+r.Max.Y)/2)
-}
-
-func absInt(v int) int {
-	if v < 0 {
-		return -v
-	}
-	return v
-}
-
-func truncateClipboard(s string, maxBytes int) string {
-	s = strings.TrimRight(s, "\x00")
-	if len(s) <= maxBytes {
-		return s
-	}
-	return s[:maxBytes] + "...(truncated)"
 }

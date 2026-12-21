@@ -11,8 +11,9 @@ import (
 	"time"
 
 	"computer-use/internal/action"
+	"computer-use/internal/agent"
 	"computer-use/internal/input"
-	"computer-use/internal/runtime"
+	"computer-use/internal/safety"
 	"computer-use/internal/x11"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -122,8 +123,8 @@ func solidRGBA(w, h int, c color.RGBA) *image.RGBA {
 	return img
 }
 
-func fastMCPWaiter() *runtime.Waiter {
-	return runtime.NewWaiter(runtime.WaitConfig{
+func fastMCPWaiter() *agent.Waiter {
+	return agent.NewWaiter(agent.WaitConfig{
 		InitialWait:         2 * time.Millisecond,
 		SlowActionWait:      2 * time.Millisecond,
 		PollInterval:        2 * time.Millisecond,
@@ -196,7 +197,7 @@ func TestMCPServerCoreFlowSafetyLoopAndHalt(t *testing.T) {
 		Env:     desk,
 		Backend: fi,
 		Text:    fi,
-		Safety:  runtime.NewSafetyGate(runtime.DefaultSafetyConfig(), nil, nil),
+		Safety:  safety.NewSafetyGate(safety.DefaultSafetyConfig(), nil, nil),
 		Waiter:  fastMCPWaiter(),
 	})
 	if err != nil {

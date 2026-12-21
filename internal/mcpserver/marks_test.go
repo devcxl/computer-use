@@ -1,14 +1,15 @@
 package mcpserver
 
 import (
+	"computer-use/internal/imageutil"
 	"context"
 	"image"
 	"image/color"
 	"testing"
 
 	"computer-use/internal/a11y"
+	"computer-use/internal/agent"
 	"computer-use/internal/ocr"
-	"computer-use/internal/runtime"
 	"computer-use/internal/x11"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"time"
@@ -188,7 +189,7 @@ func TestZoomCropOCRSomMarksAndMarkIDClick(t *testing.T) {
 		t.Fatalf("expected 1 click, got %d", len(fi.clicks))
 	}
 	// Switch center is (562, 501).
-	if absInt(fi.clicks[0][0]-562) > 2 || absInt(fi.clicks[0][1]-501) > 2 {
+	if imageutil.AbsInt(fi.clicks[0][0]-562) > 2 || imageutil.AbsInt(fi.clicks[0][1]-501) > 2 {
 		t.Fatalf("mark_id click missed switch center (562,501): got (%d,%d)", fi.clicks[0][0], fi.clicks[0][1])
 	}
 }
@@ -232,7 +233,7 @@ func TestForgivingClickTextAndA11yAriaFallbackAndUnchangedNearbyTargets(t *testi
 		},
 	}
 
-	waiter := runtime.NewWaiter(runtime.WaitConfig{
+	waiter := agent.NewWaiter(agent.WaitConfig{
 		InitialWait:         2 * time.Millisecond,
 		SlowActionWait:      2 * time.Millisecond,
 		PollInterval:        2 * time.Millisecond,
@@ -278,7 +279,7 @@ func TestForgivingClickTextAndA11yAriaFallbackAndUnchangedNearbyTargets(t *testi
 	if ocrInfo["scope"] != "a11y" {
 		t.Fatalf("expected scope=a11y fallback, got %v", ocrInfo)
 	}
-	if len(fi.clicks) != 1 || absInt(fi.clicks[0][0]-312) > 2 || absInt(fi.clicks[0][1]-312) > 2 {
+	if len(fi.clicks) != 1 || imageutil.AbsInt(fi.clicks[0][0]-312) > 2 || imageutil.AbsInt(fi.clicks[0][1]-312) > 2 {
 		t.Fatalf("expected click at a11y icon center (312,312), got %+v", fi.clicks)
 	}
 
@@ -332,7 +333,7 @@ func TestForgivingClickTextAndA11yAriaFallbackAndUnchangedNearbyTargets(t *testi
 		t.Fatalf("expected ok on mark_id recovery click, got %v", p3)
 	}
 	lastClick := fi.clicks[len(fi.clicks)-1]
-	if absInt(lastClick[0]-530) > 2 || absInt(lastClick[1]-534) > 2 {
+	if imageutil.AbsInt(lastClick[0]-530) > 2 || imageutil.AbsInt(lastClick[1]-534) > 2 {
 		t.Fatalf("expected recovery click at 发布 center (530,534), got (%d,%d)", lastClick[0], lastClick[1])
 	}
 

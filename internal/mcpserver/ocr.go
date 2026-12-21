@@ -10,8 +10,9 @@ import (
 
 	"computer-use/internal/a11y"
 	"computer-use/internal/action"
+	"computer-use/internal/agent"
+	"computer-use/internal/locate"
 	"computer-use/internal/ocr"
-	"computer-use/internal/runtime"
 	"computer-use/internal/x11"
 	"golang.org/x/image/draw"
 )
@@ -36,6 +37,29 @@ type ocrLocateInfo struct {
 }
 
 // ocrScanResult holds OCR detections translated into primary-monitor pixel coordinates.
+// locateFailure is the user-facing failure detail of a semantic locate attempt.
+type locateFailure struct {
+	Status string // statusAmbiguous | statusNotFound
+	Reason string
+	Hint   string
+}
+
+// locateResult is the outcome of resolving a semantic action (text or near)
+// into a concrete coordinate action. Info/Nearby are returned even on failure
+// so callers can attach them to the payload.
+type locateResult struct {
+	Action  action.Action
+	Info    *ocrLocateInfo
+	Nearby  []uiTarget
+	Failure *locateFailure
+}
+
+func (r locateResult) ok() bool { return r.Failure == nil }
+
+func locateFail(info *ocrLocateInfo, nearby []uiTarget, status, reason, hint string) locateResult {
+	return locateResult{Info: info, Nearby: nearby, Failure: &locateFailure{Status: status, Reason: reason, Hint: hint}}
+}
+
 type ocrScanResult struct {
 	Items  []ocr.Item
 	Scope  string
@@ -198,6 +222,21 @@ func (s *Server) formatOCRItems(scan ocrScanResult, mon x11.Monitor, encW, encH 
 
 // resolveClickText locates the text target via OCR and synthesizes a concrete click Action
 // (with normalized coordinates) so it passes through the exact same SafetyGate and ExecuteAction path.
+// resolveSemanticAction dispatches click_text / click_near to their locator.
+func (s *Server) resolveSemanticAction(
+	ctx context.Context,
+	act action.Action,
+	frame *image.RGBA,
+	mon x11.Monitor,
+	win x11.WindowInfo,
+	encW, encH int,
+) (locateResult, error) {
+	if act.Type == action.ActClickNear {
+		return s.resolveClickNear(ctx, frame, act, mon, win, encW, encH)
+	}
+	return s.resolveClickText(ctx, frame, act, mon, win, encW, encH)
+}
+
 func (s *Server) resolveClickText(
 	ctx context.Context,
 	frame *image.RGBA,
@@ -205,12 +244,12 @@ func (s *Server) resolveClickText(
 	mon x11.Monitor,
 	win x11.WindowInfo,
 	encW, encH int,
-) (resolved action.Action, info *ocrLocateInfo, status string, reason string, hint string, err error) {
+) (locateResult, error) {
 	if s.deps.OCR == nil && s.deps.A11y == nil {
-		return action.Action{}, nil, "", "", "", fmt.Errorf("OCR is not enabled (run 'computer-use ocr-init' once and restart MCP, or pass -ocr-url)")
+		return locateResult{}, fmt.Errorf("OCR is not enabled (run 'computer-use ocr-init' once and restart MCP, or pass -ocr-url)")
 	}
 
-	query := ocr.Query{
+	query := locate.Query{
 		Text:       *act.Text,
 		MatchMode:  act.MatchMode,
 		Region:     act.Region,
@@ -219,25 +258,26 @@ func (s *Server) resolveClickText(
 
 	var (
 		scan     ocrScanResult
-		cand     ocr.Candidate
-		cands    []ocr.Candidate
+		cand     locate.Candidate
+		cands    []locate.Candidate
 		matchErr error
 	)
 
 	if s.deps.OCR != nil {
+		var err error
 		scan, err = s.runOCR(ctx, frame, mon, win, act.Scope)
 		if err != nil {
-			return action.Action{}, nil, "", "", "", err
+			return locateResult{}, err
 		}
-		cand, cands, matchErr = ocr.Match(scan.Items, scan.ImgW, scan.ImgH, query)
+		cand, cands, matchErr = locate.Match(scan.Items, scan.ImgW, scan.ImgH, query)
 
 		// If not found on a wide window (>1280px), retry once at higher detection resolution (1600)
 		// to catch tiny 11-13px web/form labels before falling back to AT-SPI2 or failing.
-		var nfCheck *ocr.NotFoundError
+		var nfCheck *locate.NotFoundError
 		if errors.As(matchErr, &nfCheck) && max(scan.ImgW, scan.ImgH) > 1280 {
 			if _, ok := s.deps.OCR.(limitRecognizer); ok {
 				if hiScan, hiErr := s.runOCRWithLimit(ctx, frame, mon, win, act.Scope, 1600); hiErr == nil {
-					if hiCand, hiCands, hiMatchErr := ocr.Match(hiScan.Items, hiScan.ImgW, hiScan.ImgH, query); hiMatchErr == nil || !errors.As(hiMatchErr, &nfCheck) {
+					if hiCand, hiCands, hiMatchErr := locate.Match(hiScan.Items, hiScan.ImgW, hiScan.ImgH, query); hiMatchErr == nil || !errors.As(hiMatchErr, &nfCheck) {
 						scan = hiScan
 						cand = hiCand
 						cands = hiCands
@@ -247,11 +287,11 @@ func (s *Server) resolveClickText(
 			}
 		}
 	} else {
-		matchErr = &ocr.NotFoundError{QueryText: *act.Text}
+		matchErr = &locate.NotFoundError{QueryText: *act.Text}
 	}
 
 	// Fallback to AT-SPI2 accessibility labels (catches icon buttons with aria-label/tooltip like "复制" or "更多操作").
-	var nfFallback *ocr.NotFoundError
+	var nfFallback *locate.NotFoundError
 	if (s.deps.OCR == nil || errors.As(matchErr, &nfFallback)) && s.deps.A11y != nil {
 		if elems, aErr := s.deps.A11y.QueryWindow(ctx, win, image.Rectangle{}); aErr == nil && len(elems) > 0 {
 			baseRect := image.Rect(mon.X, mon.Y, mon.X+frame.Bounds().Dx(), mon.Y+frame.Bounds().Dy())
@@ -278,33 +318,37 @@ func (s *Server) resolveClickText(
 	}
 
 	if matchErr != nil {
-		var ambErr *ocr.AmbiguousError
+		var ambErr *locate.AmbiguousError
 		if errors.As(matchErr, &ambErr) {
 			formatted := make([]ocrTextEntry, 0, len(cands))
 			for _, c := range cands {
 				formatted = append(formatted, s.formatOCRCandidate(c, scan.OffX, scan.OffY, mon, encW, encH))
 			}
-			return action.Action{},
-				&ocrLocateInfo{Scope: scan.Scope, Cached: scan.Cached, Candidates: formatted},
-				"ambiguous",
-				ambErr.Error(),
-				"Specify region (top/bottom/left/right/center) or occurrence (0=first, -1=last), or click one of the returned candidate centers directly.",
-				nil
+			return locateResult{
+				Info: &ocrLocateInfo{Scope: scan.Scope, Cached: scan.Cached, Candidates: formatted},
+				Failure: &locateFailure{
+					Status: statusAmbiguous,
+					Reason: ambErr.Error(),
+					Hint:   "Specify region (top/bottom/left/right/center) or occurrence (0=first, -1=last), or click one of the returned candidate centers directly.",
+				},
+			}, nil
 		}
-		var nfErr *ocr.NotFoundError
+		var nfErr *locate.NotFoundError
 		if errors.As(matchErr, &nfErr) {
 			h := "Text not found in active window OCR/a11y. Try scope=\"screen\", or use desktop_state with zoom_x/zoom_y (which auto-marks clickable targets with mark_id)."
 			if scan.Scope == "screen" {
 				h = "Text not found on screen. Inspect the screenshot or use desktop_state with zoom_x/zoom_y (auto-marks targets with mark_id)."
 			}
-			return action.Action{},
-				&ocrLocateInfo{Scope: scan.Scope, Cached: scan.Cached},
-				"not_found",
-				nfErr.Error(),
-				h,
-				nil
+			return locateResult{
+				Info: &ocrLocateInfo{Scope: scan.Scope, Cached: scan.Cached},
+				Failure: &locateFailure{
+					Status: statusNotFound,
+					Reason: nfErr.Error(),
+					Hint:   h,
+				},
+			}, nil
 		}
-		return action.Action{}, nil, "", "", "", matchErr
+		return locateResult{}, matchErr
 	}
 
 	// Convert matched center from targetImg pixel coords to normalized [0,1] monitor coords.
@@ -337,7 +381,7 @@ func (s *Server) resolveClickText(
 		clickType = action.ActRightClick
 	}
 
-	resolved = action.Action{
+	resolved := action.Action{
 		Type:   clickType,
 		X:      &nx,
 		Y:      &ny,
@@ -349,7 +393,7 @@ func (s *Server) resolveClickText(
 	px, py := action.NormToScreen(nx, ny, mon.X, mon.Y, mon.Width, mon.Height)
 	finalCenter := s.formatCursor(px, py, mon, encW, encH)
 	boxCopy := entry.Box
-	info = &ocrLocateInfo{
+	info := &ocrLocateInfo{
 		MatchedText: cand.Item.Text,
 		Score:       cand.Item.Score,
 		Center:      &finalCenter,
@@ -357,7 +401,7 @@ func (s *Server) resolveClickText(
 		Scope:       scan.Scope,
 		Cached:      scan.Cached,
 	}
-	return resolved, info, "ok", "", "", nil
+	return locateResult{Action: resolved, Info: info}, nil
 }
 
 // executeWaitForText polls using cheap DiffRatio gating (<2ms) and only invokes the OCR
@@ -464,7 +508,7 @@ func (s *Server) executeWaitForText(
 
 		// Gate expensive OCR behind cheap <2ms DiffRatio or 500ms fallback tick.
 		if !winChanged && time.Since(lastOCRAt) < 500*time.Millisecond {
-			if runtime.DiffRatio(lastOCRFrame, curFrame, image.Rectangle{}, 12) < 0.001 {
+			if agent.DiffRatio(lastOCRFrame, curFrame, image.Rectangle{}, 12) < 0.001 {
 				continue
 			}
 		}

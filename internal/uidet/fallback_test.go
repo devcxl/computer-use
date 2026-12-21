@@ -1,4 +1,4 @@
-package x11
+package uidet
 
 import (
 	"image"
@@ -78,23 +78,5 @@ func TestDetectVisualControlsFindsSwitchAndCopyIcon(t *testing.T) {
 	}
 	if !foundSwitch || !foundCopy {
 		t.Fatalf("missing expected detections: switch=%v copy=%v ctrls=%+v", foundSwitch, foundCopy, ctrls)
-	}
-}
-
-func TestDrawMarksDoesNotMutateSource(t *testing.T) {
-	src := image.NewRGBA(image.Rect(0, 0, 120, 80))
-	marks := []OverlayMark{
-		{ID: 1, Kind: "a11y", Box: image.Rect(20, 20, 50, 40)},
-		{ID: 2, Kind: "icon", Box: image.Rect(60, 25, 80, 45)},
-	}
-	out := DrawMarks(src, marks)
-	if out == src {
-		t.Fatalf("DrawMarks must return a copy")
-	}
-	if src.RGBAAt(20, 20).R != 0 || src.RGBAAt(20, 20).A != 0 {
-		t.Fatalf("source image was mutated")
-	}
-	if out.RGBAAt(20, 20).A == 0 {
-		t.Fatalf("expected mark border drawn on output")
 	}
 }

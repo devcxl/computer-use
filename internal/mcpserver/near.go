@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"computer-use/internal/action"
-	"computer-use/internal/runtime"
+	"computer-use/internal/agent"
+	"computer-use/internal/imageutil"
+	"computer-use/internal/uidet"
 	"computer-use/internal/x11"
 	"golang.org/x/image/draw"
 )
@@ -24,9 +26,9 @@ func (s *Server) resolveClickNear(
 	mon x11.Monitor,
 	win x11.WindowInfo,
 	encW, encH int,
-) (resolved action.Action, info *ocrLocateInfo, nearby []uiMarkEntry, status string, reason string, hint string, err error) {
+) (locateResult, error) {
 	if frame == nil {
-		return action.Action{}, nil, nil, "", "", "", fmt.Errorf("nil frame for click_near")
+		return locateResult{}, fmt.Errorf("nil frame for click_near")
 	}
 
 	// Step 1: Locate anchor text using the same OCR (1280 -> 1600 retry) + AT-SPI2 resolver.
@@ -39,22 +41,24 @@ func (s *Server) resolveClickNear(
 		Region:     act.Region,
 		Occurrence: act.Occurrence,
 	}
-	_, anchorInfo, locStatus, locReason, locHint, err := s.resolveClickText(ctx, frame, anchorAct, mon, win, encW, encH)
+	anchorRes, err := s.resolveClickText(ctx, frame, anchorAct, mon, win, encW, encH)
 	if err != nil {
-		return action.Action{}, nil, nil, "", "", "", err
+		return locateResult{}, err
 	}
-	if locStatus != "ok" {
-		return action.Action{}, anchorInfo, nil, locStatus, fmt.Sprintf("anchor %q %s: %s", anchorText, locStatus, locReason), locHint, nil
+	if !anchorRes.ok() {
+		f := anchorRes.Failure
+		return locateFail(anchorRes.Info, nil, f.Status, fmt.Sprintf("anchor %q %s: %s", anchorText, f.Status, f.Reason), f.Hint), nil
 	}
+	anchorInfo := anchorRes.Info
 	if anchorInfo == nil || anchorInfo.Box == nil {
-		return action.Action{}, anchorInfo, nil, "not_found", fmt.Sprintf("anchor %q returned no bounding box", anchorText), "Try desktop_state with zoom_x/zoom_y.", nil
+		return locateFail(anchorInfo, nil, statusNotFound, fmt.Sprintf("anchor %q returned no bounding box", anchorText), "Try desktop_state with zoom_x/zoom_y."), nil
 	}
 
 	// Convert anchor box back to frame pixel coordinates.
 	b := frame.Bounds()
 	anchorRect := s.coordBoxToFrameRect(*anchorInfo.Box, frame, encW, encH)
 	if anchorRect.Empty() {
-		return action.Action{}, anchorInfo, nil, "not_found", fmt.Sprintf("invalid anchor bounds for %q", anchorText), "", nil
+		return locateFail(anchorInfo, nil, statusNotFound, fmt.Sprintf("invalid anchor bounds for %q", anchorText), ""), nil
 	}
 
 	// Determine bounding workspace (active window by default, full screen if scope=screen).
@@ -74,9 +78,9 @@ func (s *Server) resolveClickNear(
 	// Step 2: Build directional search strip relative to anchorRect.
 	strip := buildDirectionalStrip(anchorRect, boundRect, act.Direction)
 	if strip.Dx() < 12 || strip.Dy() < 12 {
-		return action.Action{}, anchorInfo, nil, "not_found",
+		return locateFail(anchorInfo, nil, statusNotFound,
 			fmt.Sprintf("no room %s of anchor %q", act.Direction, anchorText),
-			"Try another direction (right/left/below/above) or use zoom_x/zoom_y.", nil
+			"Try another direction (right/left/below/above) or use zoom_x/zoom_y."), nil
 	}
 
 	// Step 3: Detect clickable controls inside strip (AT-SPI2 + OmniParser ONNX or pure-Go visual detector).
@@ -115,7 +119,7 @@ func (s *Server) resolveClickNear(
 				if cb.Dx() < 6 || cb.Dy() < 6 {
 					continue
 				}
-				if !anchorLocal.Empty() && overlapsAnyRect(cb, []image.Rectangle{anchorLocal}, 0.50) {
+				if !anchorLocal.Empty() && imageutil.OverlapsAny(cb, []image.Rectangle{anchorLocal}, 0.50) {
 					continue
 				}
 				if cb.Dx()*cb.Dy() > (strip.Dx()*strip.Dy()*3)/4 {
@@ -144,7 +148,7 @@ func (s *Server) resolveClickNear(
 				if cb.Dx() < 8 || cb.Dy() < 8 {
 					continue
 				}
-				if overlapsAnyRect(cb, excludeBoxes, 0.35) {
+				if imageutil.OverlapsAny(cb, excludeBoxes, 0.35) {
 					continue
 				}
 				cands = append(cands, nearCand{
@@ -156,7 +160,7 @@ func (s *Server) resolveClickNear(
 			}
 		}
 	} else {
-		visuals := x11.DetectVisualControls(sub, excludeBoxes, 20)
+		visuals := uidet.DetectVisualControls(sub, excludeBoxes, 20)
 		for _, vc := range visuals {
 			cands = append(cands, nearCand{
 				kind:    vc.Kind,
@@ -181,8 +185,8 @@ func (s *Server) resolveClickNear(
 	// Cache all strip candidates as marks so if index is out of range (or caller inspects), mark_id works immediately.
 	fw := float64(max(1, b.Dx()-1))
 	fh := float64(max(1, b.Dy()-1))
-	stripEntries := make([]uiMarkEntry, 0, min(len(filtered), 8))
-	stripCache := make(map[int]cachedMark, min(len(filtered), 8))
+	stripEntries := make([]uiTarget, 0, min(len(filtered), 8))
+	stripCache := make(map[int]cachedTarget, min(len(filtered), 8))
 	for i, c := range filtered {
 		if i >= 8 {
 			break
@@ -202,7 +206,7 @@ func (s *Server) resolveClickNear(
 		if bm != nil {
 			boxMeta = *bm
 		}
-		entry := uiMarkEntry{
+		entry := uiTarget{
 			ID:      id,
 			Kind:    c.kind,
 			Role:    c.role,
@@ -217,7 +221,7 @@ func (s *Server) resolveClickNear(
 		ny := max(0.0, min(1.0, float64(offY+ctr.Y)/fh))
 		patch, patchRect, hasPatch := capturePatchFingerprint(frame, b.Min.X+offX+ctr.X, b.Min.Y+offY+ctr.Y)
 		stripEntries = append(stripEntries, entry)
-		stripCache[id] = cachedMark{
+		stripCache[id] = cachedTarget{
 			entry:     entry,
 			nx:        nx,
 			ny:        ny,
@@ -234,11 +238,11 @@ func (s *Server) resolveClickNear(
 	}
 	if len(filtered) == 0 || idx >= len(filtered) {
 		if len(stripCache) > 0 {
-			s.lastMarks = stripCache
+			s.targets.SetAll(stripCache)
 		}
-		return action.Action{}, anchorInfo, stripEntries, "not_found",
+		return locateFail(anchorInfo, stripEntries, statusNotFound,
 			fmt.Sprintf("found %d %s control(s) %s of anchor %q (wanted index %d)", len(filtered), act.Kind, act.Direction, anchorText, idx),
-			"Check nearby_targets or call desktop_state with zoom_x/zoom_y centered near the anchor.", nil
+			"Check nearby_targets or call desktop_state with zoom_x/zoom_y centered near the anchor."), nil
 	}
 
 	picked := filtered[idx]
@@ -253,7 +257,7 @@ func (s *Server) resolveClickNear(
 	case "right":
 		clickType = action.ActRightClick
 	}
-	resolved = action.Action{
+	resolved := action.Action{
 		Type:   clickType,
 		X:      &nx,
 		Y:      &ny,
@@ -269,14 +273,14 @@ func (s *Server) resolveClickNear(
 		Height: picked.cropBox.Dy(),
 	}
 	bm := s.formatWindowBounds(wb, mon, encW, encH)
-	info = &ocrLocateInfo{
+	info := &ocrLocateInfo{
 		MatchedText: fmt.Sprintf("%s -> %s[%d] (%s)", anchorInfo.MatchedText, act.Direction, idx, picked.kind),
 		Score:       anchorInfo.Score,
 		Center:      &finalCenter,
 		Box:         bm,
 		Scope:       anchorInfo.Scope,
 	}
-	return resolved, info, nil, "ok", "", "", nil
+	return locateResult{Action: resolved, Info: info}, nil
 }
 
 func buildDirectionalStrip(anchor, bound image.Rectangle, direction string) image.Rectangle {
@@ -420,7 +424,7 @@ func (s *Server) executeWaitForChange(
 		curWin = w
 
 		winChanged := w.ID != initialWin.ID || w.Title != initialWin.Title
-		if winChanged || runtime.DiffRatio(initialFrame, curFrame, image.Rectangle{}, 12) >= 0.005 {
+		if winChanged || agent.DiffRatio(initialFrame, curFrame, image.Rectangle{}, 12) >= 0.005 {
 			// Brief settle capture so caller doesn't see a half-painted frame.
 			tm2 := time.NewTimer(120 * time.Millisecond)
 			select {

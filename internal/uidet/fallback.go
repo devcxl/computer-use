@@ -1,7 +1,9 @@
-package x11
+package uidet
 
 import (
 	"image"
+
+	"computer-use/internal/imageutil"
 	"math"
 	"sort"
 )
@@ -201,7 +203,7 @@ func DetectVisualControls(img *image.RGBA, exclude []image.Rectangle, maxControl
 		}
 
 		rect := image.Rect(tx0, ty0, tx1, ty1)
-		if overlapsAny(rect, exclude, 0.30) {
+		if imageutil.OverlapsAny(rect, exclude, 0.30) {
 			continue
 		}
 
@@ -233,40 +235,13 @@ func DetectVisualControls(img *image.RGBA, exclude []image.Rectangle, maxControl
 		if len(selected) >= maxControls {
 			break
 		}
-		if overlapsAny(c.Box, selBoxes, 0.35) {
+		if imageutil.OverlapsAny(c.Box, selBoxes, 0.35) {
 			continue
 		}
 		selected = append(selected, c)
 		selBoxes = append(selBoxes, c.Box)
 	}
 	return selected
-}
-
-func overlapsAny(r image.Rectangle, list []image.Rectangle, minRatio float64) bool {
-	cx := (r.Min.X + r.Max.X) / 2
-	cy := (r.Min.Y + r.Max.Y) / 2
-	areaR := r.Dx() * r.Dy()
-	if areaR <= 0 {
-		return true
-	}
-	for _, o := range list {
-		if o.Empty() {
-			continue
-		}
-		if cx >= o.Min.X && cx <= o.Max.X && cy >= o.Min.Y && cy <= o.Max.Y {
-			return true
-		}
-		inter := r.Intersect(o)
-		if inter.Empty() {
-			continue
-		}
-		areaO := o.Dx() * o.Dy()
-		denom := min(areaR, areaO)
-		if denom > 0 && float64(inter.Dx()*inter.Dy())/float64(denom) >= minRatio {
-			return true
-		}
-	}
-	return false
 }
 
 func absDiff(a, b int) int {
