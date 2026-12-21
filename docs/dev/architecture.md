@@ -35,7 +35,7 @@ flowchart TD
 
 ```text
 computer-use/
-├── cmd/computer-use/main.go        # CLI 入口（probe / smoke / run / mcp / ocr-init / ocr-probe / ui-probe / a11y-probe）
+├── cmd/computer-use/               # CLI 入口，按子命令拆分文件（main.go + cmd_*.go）
 ├── internal/
 │   ├── x11/
 │   │   ├── conn.go                 # 单一 xgb.Conn、RandR 主屏检测、EWMH Atom 与键码表
@@ -43,7 +43,6 @@ computer-use/
 │   │   ├── capture_shm.go          # MIT-SHM 共享内存零拷贝截屏（自动 IPC_RMID + GetImage 回退）
 │   │   ├── window.go               # _NET_ACTIVE_WINDOW / _NET_CLIENT_LIST / PID / Bounds / ActivateWindow
 │   │   ├── overlay.go              # CropNormalized、ZoomToMinMaxDim、自适应坐标网格与 Set-of-Mark 编号绘制
-│   │   ├── marks.go                # 纯 Go 视觉控件/图标检测器（未下载 icon_detect.onnx 时的零依赖兜底）
 │   │   ├── xtest.go                # InputBackend 的 XTEST 实现（unchecked 批发送 + Sync + defer 防卡键）
 │   │   └── hotkey.go               # QueryKeymap + QueryPointer 30ms 双保险急停监控
 │   ├── input/
@@ -55,27 +54,42 @@ computer-use/
 │   ├── ort/
 │   │   ├── ort_cgo.go              # 极薄 CGo 桥接系统 libonnxruntime.so（共享唯一 OrtEnv、CUDA 静默回退 CPU）
 │   │   └── ort_nocgo.go            # CGO_ENABLED=0 编译安全降级 stub
+│   ├── locate/
+│   │   └── locate.go               # 纯文本匹配（Query/Candidate/Match/规范化/region/occurrence），无 OCR/X11 依赖
+│   ├── imageutil/
+│   │   └── imageutil.go            # 帧差比值、整数裁剪等图像/像素小工具，供 OCR/UIDet/MCP 共用
 │   ├── ocr/
 │   │   ├── ppocr.go                # 纯 Go PP-OCRv4 前后处理（DBNet BFS+Unclip / Rec 按宽批处理 / CTC / 帧差缓存）
-│   │   ├── match.go                # 文本规范化、精确/子串评分、字符比例 X 插值、region/occurrence 消歧
-│   │   ├── client.go               # Recognizer 接口 + 可选外部 HTTP OCR 兼容客户端
+│   │   ├── client.go               # Recognizer 接口 + 可选外部 HTTP OCR 兼容客户端（类型别名指向 locate）
 │   │   └── download.go             # 多镜像原子化模型下载器（PP-OCRv4 + OmniParser icon_detect.onnx）
 │   ├── uidet/
-│   │   └── detector.go             # 内嵌 OmniParser YOLOv8 ONNX 检测器（640x640 letterbox + NMS + 帧差缓存）
+│   │   ├── detector.go             # 内嵌 OmniParser YOLOv8 ONNX 检测器（640x640 letterbox + NMS + 帧差缓存）
+│   │   └── fallback.go             # 纯 Go 视觉控件/图标检测器（未下载 icon_detect.onnx 时的零依赖兜底）
 │   ├── a11y/
 │   │   └── atspi.go                # 纯 Go godbus AT-SPI2 客户端（按 PID 过滤活动窗口、预算遍历、角色/状态/值提取）
+│   ├── safety/
+│   │   └── safety.go               # 规则门控（黑名单热键 / 危险区 / 破坏性语义关键词）与终端确认
+│   ├── agent/
+│   │   ├── step_exec.go            # StepExecutor.ExecuteStep：run 与 MCP 共用的单步执行/校验入口
+│   │   ├── verify.go               # VerifyAfterAction：执行后 Waiter 封装
+│   │   ├── waiter.go               # 自适应双阶段帧差检测算法（按宽自动降采样）
+│   │   └── runner.go               # run/smoke 主循环、防死循环状态机与 JSONL 落盘
+│   ├── ctxutil/
+│   │   └── sleep.go                # 可取消 Sleep，供 agent/input/x11 共用
 │   ├── mcpserver/
-│   │   ├── server.go               # 4 个 MCP 工具、串行锁、永久急停熔断、防错宽容、序列执行与审计日志
+│   │   ├── server.go               # Server 组装、工具注册、窗口/截图/审计辅助
+│   │   ├── types.go                # MCP 输入输出结构（ActionParams 内嵌共享字段）
+│   │   ├── status.go               # 状态/结果常量、loopGuard、targetStore
+│   │   ├── step.go                 # 单步执行器 runStep（安全门/定位/执行/等待/熔断），供 action 与 sequence 共用
+│   │   ├── state.go                # desktop_state 处理
+│   │   ├── action.go               # desktop_action 处理（调用 runStep）
+│   │   ├── sequence.go             # desktop_sequence 处理（循环调用 runStep）
 │   │   ├── ocr.go                  # 窗口/裁剪原生分辨率 OCR、1600 高清重试、AT-SPI2 兜底与 wait_for_text
 │   │   ├── marks.go                # AT-SPI2 + OCR + OmniParser 融合标注、16x16 局部防过期与 nearby_targets
 │   │   └── near.go                 # click_near 定向条带定位、wait_for_change 与物理鼠标接管检测
 │   ├── vision/
 │   │   ├── client.go               # VisionClient 接口、滑动轨迹与 ScriptedClient
 │   │   └── openai.go               # net/http 云端 OpenAI 兼容适配器（供 run 模式）
-│   └── runtime/
-│       ├── waiter.go               # 自适应双阶段帧差检测算法（按宽自动降采样）
-│       ├── safety.go               # 规则门控（黑名单热键 / 危险区 / 破坏性语义关键词）与终端确认
-│       └── runner.go               # run/smoke 主循环、防死循环状态机与 JSONL 落盘
 └── docs/                           # VitePress 文档站点
 ```
 

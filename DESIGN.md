@@ -86,18 +86,22 @@ computer-use/
 │   │   └── detector.go             # OmniParser YOLOv8 ONNX 检测器（640x640 letterbox + NMS + 缓存）
 │   ├── a11y/
 │   │   └── atspi.go                # 纯 Go godbus AT-SPI2 无障碍树客户端
+│   ├── safety/
+│   │   └── safety.go               # 黑名单热键、危险区、破坏性语义关键词确认与 Fail-safe
+│   ├── agent/
+│   │   ├── step_exec.go            # run 与 MCP 共用的单步执行/校验入口
+│   │   ├── verify.go               # 执行后 Waiter 封装
+│   │   ├── waiter.go               # 自适应双阶段帧差校验
+│   │   └── runner.go               # run / smoke 主循环、防死循环与 JSONL 审计
 │   ├── mcpserver/
 │   │   ├── server.go               # 4 工具、串行锁、永久急停熔断、防错宽容、序列断言与审计日志
+│   │   ├── step.go                 # 单步执行器 runStep，供 action / sequence 共用
 │   │   ├── ocr.go                  # 窗口/裁剪原生 OCR、1600 重试、AT-SPI2 兜底与 wait_for_text
 │   │   ├── marks.go                # 多源 Set-of-Mark 融合、16x16 局部防过期与 nearby_targets
 │   │   └── near.go                 # click_near 锚点相对定位、wait_for_change 与物理鼠标接管检测
 │   ├── vision/
 │   │   ├── client.go               # VisionClient 接口、滑动轨迹与 ScriptedClient
 │   │   └── openai.go               # OpenAI 兼容 HTTP 适配器（供 run 模式）
-│   └── runtime/
-│       ├── waiter.go               # 自适应双阶段帧差校验
-│       ├── safety.go               # 黑名单热键、危险区、破坏性语义关键词确认与 Fail-safe
-│       └── runner.go               # run / smoke 主循环、防死循环与 JSONL 审计
 └── docs/                           # VitePress 文档站点
 ```
 
