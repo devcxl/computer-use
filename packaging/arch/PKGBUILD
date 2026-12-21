@@ -1,6 +1,6 @@
 # Maintainer: devcxl <https://github.com/devcxl>
 pkgname=computer-use
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Lightweight Linux X11 desktop automation MCP server with embedded ONNX Runtime OCR"
 arch=('x86_64')

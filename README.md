@@ -11,7 +11,7 @@
 sudo pacman -S xsel xorg-xrandr onnxruntime-cpu
 
 # 2. 从 Releases 安装 Arch 包，或下载单文件二进制后放到 PATH 中
-sudo pacman -U computer-use-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U computer-use-0.2.0-1-x86_64.pkg.tar.zst
 
 # 3. 下载本地识别模型（约 27 MB，只需一次）
 computer-use ocr-init
@@ -63,7 +63,7 @@ computer-use ocr-init
 
 ```bash
 # 方式一：使用 Release 中的 Arch 包
-sudo pacman -U computer-use-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U computer-use-0.2.0-1-x86_64.pkg.tar.zst
 
 # 方式二：从本地 PKGBUILD 构建安装
 sudo pacman -S --needed base-devel go onnxruntime-cpu xsel xorg-xrandr

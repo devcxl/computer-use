@@ -121,7 +121,7 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 	s.mcpSrv = mcp.NewServer(
 		&mcp.Implementation{
 			Name:    "computer-use",
-			Version: "0.1.0",
+			Version: "0.2.0",
 		},
 		&mcp.ServerOptions{
 			Instructions: s.serverInstructions(),
