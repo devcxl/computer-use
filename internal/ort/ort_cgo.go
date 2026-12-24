@@ -154,6 +154,16 @@ static ort_handle* ort_create_session(const char* model_path, int want_cuda, int
     st = api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &h->mem_info);
     if (st) { *err_out = dup_ort_status(api, st); goto fail; }
 
+    size_t in_count = 0, out_count = 0;
+    st = api->SessionGetInputCount(h->session, &in_count);
+    if (st) { *err_out = dup_ort_status(api, st); goto fail; }
+    st = api->SessionGetOutputCount(h->session, &out_count);
+    if (st) { *err_out = dup_ort_status(api, st); goto fail; }
+    if (in_count != 1 || out_count != 1) {
+        *err_out = strdup("model must have exactly 1 input and 1 output tensor");
+        goto fail;
+    }
+
     OrtAllocator* alloc = NULL;
     st = api->GetAllocatorWithDefaultOptions(&alloc);
     if (st) { *err_out = dup_ort_status(api, st); goto fail; }
@@ -231,6 +241,24 @@ static int ort_run_float32(
 
     st = api->GetTensorTypeAndShape(out_tensor, &info);
     if (st) { *err_out = dup_ort_status(api, st); goto fail; }
+
+    ONNXTensorElementDataType elem_type;
+    st = api->GetTensorElementType(info, &elem_type);
+    if (st) { *err_out = dup_ort_status(api, st); goto fail; }
+    if (elem_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+        *err_out = strdup("output tensor is not float32");
+        goto fail;
+    }
+
+    const OrtMemoryInfo* out_mem_info = NULL;
+    st = api->GetTensorMemoryInfo(out_tensor, &out_mem_info);
+    if (st) { *err_out = dup_ort_status(api, st); goto fail; }
+    OrtMemoryInfoDeviceType out_device_type;
+    api->MemoryInfoGetDeviceType(out_mem_info, &out_device_type);
+    if (out_device_type != OrtMemoryInfoDeviceType_CPU) {
+        *err_out = strdup("output tensor is not in CPU memory; refusing to read device memory");
+        goto fail;
+    }
 
     size_t dims_count = 0;
     st = api->GetDimensionsCount(info, &dims_count);
@@ -351,8 +379,8 @@ func (s *Session) UsingCUDA() bool {
 
 // RunFloat32 executes a single float32 input -> float32 output inference pass.
 func (s *Session) RunFloat32(inData []float32, inShape []int64) ([]float32, []int64, error) {
-	if len(inData) == 0 || len(inShape) == 0 {
-		return nil, nil, fmt.Errorf("empty input tensor")
+	if err := validateFloat32Input(inData, inShape); err != nil {
+		return nil, nil, err
 	}
 
 	s.mu.Lock()
