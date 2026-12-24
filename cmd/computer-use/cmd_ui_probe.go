@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"computer-use/internal/ocr"
 	"computer-use/internal/ort"
 	"computer-use/internal/uidet"
@@ -79,14 +80,17 @@ func cmdUIProbe(args []string) error {
 	}
 	if *outPath != "" {
 		annotated := x11.DrawTargets(rgba, marks)
-		of, err := os.Create(*outPath)
-		if err != nil {
-			return err
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, annotated); err != nil {
+			return fmt.Errorf("encode annotated png: %w", err)
 		}
-		err = png.Encode(of, annotated)
-		_ = of.Close()
-		if err != nil {
-			return err
+		if dir := filepath.Dir(*outPath); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return fmt.Errorf("create output directory: %w", err)
+			}
+		}
+		if err := os.WriteFile(*outPath, buf.Bytes(), 0o600); err != nil {
+			return fmt.Errorf("write annotated png: %w", err)
 		}
 		fmt.Printf("Marked  : %s\n", *outPath)
 	}

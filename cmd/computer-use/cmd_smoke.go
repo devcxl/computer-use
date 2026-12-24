@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"computer-use/internal/action"
 	"computer-use/internal/agent"
 	"computer-use/internal/input"
@@ -8,6 +9,7 @@ import (
 	"computer-use/internal/vision"
 	"computer-use/internal/x11"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -24,7 +26,7 @@ func cmdSmoke(args []string) error {
 	fs := flag.NewFlagSet("smoke", flag.ExitOnError)
 	display := fs.String("display", "", "X11 display (default: $DISPLAY)")
 	logDir := fs.String("log-dir", "", "session log directory (default: ./sessions/smoke-<timestamp>)")
-	hotkey := fs.String("hotkey", envOr("CU_HOTKEY", "super+f12"), "emergency stop hotkey (empty to disable)")
+	hotkey := fs.String("hotkey", envHotkey("CU_HOTKEY", "super+f12"), "emergency stop hotkey (empty to disable)")
 	keepTerm := fs.Bool("keep-terminal", false, "keep the spawned terminal open after smoke test")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -47,6 +49,8 @@ func cmdSmoke(args []string) error {
 	waitWatch, err := conn.WatchEmergencyStop(ctx, *hotkey, 5, 30*time.Millisecond, func(reason string) {
 		slog.Warn("emergency stop triggered", "reason", reason)
 		cancel(fmt.Errorf("%w: %s", safety.ErrEmergencyStop, reason))
+	}, func(err error) {
+		slog.Warn("emergency stop monitor error", "err", err)
 	})
 	if err != nil {
 		cancel(nil)
@@ -160,6 +164,52 @@ func cmdSmoke(args []string) error {
 	}
 	if report.StopReason != agent.StopDone {
 		return fmt.Errorf("smoke ended with stop_reason=%s (%s)", report.StopReason, report.Message)
+	}
+	return verifySmokeLog(*logDir)
+}
+
+// verifySmokeLog checks the session log produced by the scripted smoke run to
+// ensure the type and enter actions actually changed the UI instead of only
+// reaching the terminal ActDone step.
+func verifySmokeLog(logDir string) error {
+	f, err := os.Open(filepath.Join(logDir, "session.jsonl"))
+	if err != nil {
+		return fmt.Errorf("open smoke session log: %w", err)
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	seen := map[string]bool{}
+	changed := map[string]bool{}
+	for scanner.Scan() {
+		var entry struct {
+			Action struct {
+				Type string `json:"type"`
+			} `json:"action"`
+			Outcome string `json:"outcome"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &entry); err != nil {
+			continue
+		}
+		switch entry.Action.Type {
+		case string(action.ActType), string(action.ActKey):
+			seen[entry.Action.Type] = true
+			if entry.Outcome == "changed" {
+				changed[entry.Action.Type] = true
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("read smoke session log: %w", err)
+	}
+	for _, typ := range []string{string(action.ActType), string(action.ActKey)} {
+		if !seen[typ] {
+			return fmt.Errorf("smoke session log has no %s step", typ)
+		}
+		if !changed[typ] {
+			return fmt.Errorf("smoke %s step produced no visible change", typ)
+		}
 	}
 	return nil
 }

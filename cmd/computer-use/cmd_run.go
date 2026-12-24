@@ -29,7 +29,7 @@ func cmdRun(args []string) error {
 	imgFormat := fs.String("image-format", envOr("CU_IMAGE_FORMAT", "jpeg"), "jpeg | png")
 	maxSteps := fs.Int("max-steps", 30, "maximum agent steps")
 	logDir := fs.String("log-dir", "", "session log directory (default: ./sessions/run-<timestamp>)")
-	hotkey := fs.String("hotkey", envOr("CU_HOTKEY", "super+f12"), "emergency stop hotkey")
+	hotkey := fs.String("hotkey", envHotkey("CU_HOTKEY", "super+f12"), "emergency stop hotkey")
 	autoDenyHigh := fs.Bool("auto-deny-high", false, "automatically block danger-zone actions without terminal prompt")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -38,6 +38,14 @@ func cmdRun(args []string) error {
 	task := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if task == "" {
 		return fmt.Errorf("missing task description: computer-use run [flags] <task>")
+	}
+	if *maxSteps <= 0 {
+		return fmt.Errorf("max-steps must be positive, got %d", *maxSteps)
+	}
+	switch strings.ToLower(strings.TrimSpace(*imgFormat)) {
+	case "jpeg", "jpg", "png":
+	default:
+		return fmt.Errorf("unsupported image-format %q (want jpeg or png)", *imgFormat)
 	}
 	if *logDir == "" {
 		*logDir = filepath.Join("sessions", "run-"+time.Now().Format("20060102-150405"))
@@ -66,6 +74,8 @@ func cmdRun(args []string) error {
 	waitWatch, err := conn.WatchEmergencyStop(ctx, *hotkey, 5, 30*time.Millisecond, func(reason string) {
 		slog.Warn("emergency stop triggered", "reason", reason)
 		cancel(fmt.Errorf("%w: %s", safety.ErrEmergencyStop, reason))
+	}, func(err error) {
+		slog.Warn("emergency stop monitor error", "err", err)
 	})
 	if err != nil {
 		cancel(nil)
@@ -105,5 +115,12 @@ func cmdRun(args []string) error {
 		}
 		return err
 	}
-	return nil
+	return runOutcomeError(report)
+}
+
+func runOutcomeError(report agent.RunReport) error {
+	if report.StopReason == agent.StopDone {
+		return nil
+	}
+	return fmt.Errorf("run ended with stop_reason=%s: %s", report.StopReason, report.Message)
 }

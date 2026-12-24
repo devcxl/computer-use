@@ -51,7 +51,7 @@ func cmdMCP(args []string) error {
 	ocrMinScore := fs.Float64("ocr-min-score", defOCR.MinScore, "minimum OCR confidence threshold [0..1]")
 	noA11y := fs.Bool("no-a11y", false, "disable Linux AT-SPI2 accessibility tree queries")
 	enableA11y := fs.Bool("enable-a11y", false, "set org.a11y.Status.IsEnabled=true on startup so Chromium/Electron expose DOM accessibility trees")
-	hotkey := fs.String("hotkey", envOr("CU_HOTKEY", "super+f12"), "emergency stop hotkey (empty to disable)")
+	hotkey := fs.String("hotkey", envHotkey("CU_HOTKEY", "super+f12"), "emergency stop hotkey (empty to disable)")
 	autoDenyHigh := fs.Bool("auto-deny-high", false, "strictly block danger-zone actions even with confirm_danger_zone=true")
 	logDir := fs.String("log-dir", "", "optional directory for MCP session.jsonl audit log")
 	if err := fs.Parse(args); err != nil {
@@ -180,6 +180,8 @@ func cmdMCP(args []string) error {
 	watchCtx, watchCancel := context.WithCancel(baseCtx)
 	waitWatch, err := conn.WatchEmergencyStop(watchCtx, *hotkey, 5, 30*time.Millisecond, func(reason string) {
 		srv.TriggerEmergencyStop(reason)
+	}, func(err error) {
+		logger.Warn("emergency stop monitor error", "err", err)
 	})
 	if err != nil {
 		watchCancel()

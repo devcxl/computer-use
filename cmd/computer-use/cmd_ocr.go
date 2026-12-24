@@ -70,7 +70,12 @@ func cmdOCRProbe(args []string) error {
 	cfg.ModelDir = *dir
 	cfg.UseCUDA = *useCUDA
 	cfg.MinScore = *minScore
+	// 0 means native resolution on the CLI; -1 is the internal sentinel that
+	// disables both the max-side cap and the small-image upscale.
 	cfg.DetLimitSide = *limitSide
+	if cfg.DetLimitSide == 0 {
+		cfg.DetLimitSide = -1
+	}
 	cfg.DisableCache = true
 	eng, err := ocr.NewPPOCREngine(cfg)
 	if err != nil {

@@ -110,6 +110,15 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
+// envHotkey returns CU_HOTKEY when the variable is set, even if it is empty
+// (which disables the hotkey); otherwise it returns fallback.
+func envHotkey(key, fallback string) string {
+	if v, ok := os.LookupEnv(key); ok {
+		return strings.TrimSpace(v)
+	}
+	return fallback
+}
+
 func printReport(r agent.RunReport) {
 	b, _ := json.MarshalIndent(r, "", "  ")
 	fmt.Println(string(b))

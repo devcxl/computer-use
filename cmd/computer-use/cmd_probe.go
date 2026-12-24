@@ -52,11 +52,11 @@ func cmdProbe(args []string) error {
 	encMs := time.Since(t1).Milliseconds()
 
 	if dir := filepath.Dir(*outPath); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("create output directory: %w", err)
 		}
 	}
-	if err := os.WriteFile(*outPath, encoded, 0o644); err != nil {
+	if err := os.WriteFile(*outPath, encoded, 0o600); err != nil {
 		return fmt.Errorf("write screenshot: %w", err)
 	}
 
@@ -78,12 +78,16 @@ func cmdProbe(args []string) error {
 		if err := cb.Write(ctx, probeText); err != nil {
 			return fmt.Errorf("clipboard write: %w", err)
 		}
+		defer func() {
+			if hadOrig {
+				_ = cb.Write(ctx, orig)
+			} else {
+				_ = cb.Clear(ctx)
+			}
+		}()
 		got, _, err := cb.Read(ctx)
 		if err != nil {
 			return fmt.Errorf("clipboard verify: %w", err)
-		}
-		if hadOrig {
-			_ = cb.Write(ctx, orig)
 		}
 		if got != probeText {
 			return fmt.Errorf("clipboard mismatch: got %q, want %q", got, probeText)
