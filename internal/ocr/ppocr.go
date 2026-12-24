@@ -62,7 +62,7 @@ type PPOCREngine struct {
 	inferMu sync.Mutex
 
 	cacheMu   sync.Mutex
-	lastFrame *image.RGBA
+	lastThumb *image.RGBA
 	lastItems []Item
 	lastAt    time.Time
 }
@@ -92,7 +92,7 @@ func NewPPOCREngine(cfg PPOCRConfig) (*PPOCREngine, error) {
 	if cfg.MinScore <= 0 {
 		cfg.MinScore = def.MinScore
 	}
-	if cfg.DetLimitSide <= 0 {
+	if cfg.DetLimitSide == 0 {
 		cfg.DetLimitSide = def.DetLimitSide
 	}
 	if cfg.DetThresh <= 0 {
@@ -143,6 +143,8 @@ func NewPPOCREngine(cfg PPOCRConfig) (*PPOCREngine, error) {
 
 // UsingCUDA reports whether both Det and Rec sessions are running on CUDA.
 func (e *PPOCREngine) UsingCUDA() bool {
+	e.inferMu.Lock()
+	defer e.inferMu.Unlock()
 	return e.detSess != nil && e.recSess != nil && e.detSess.UsingCUDA() && e.recSess.UsingCUDA()
 }
 
@@ -186,8 +188,8 @@ func (e *PPOCREngine) recognize(ctx context.Context, img *image.RGBA, limitSide 
 
 	if useCache {
 		e.cacheMu.Lock()
-		if e.lastFrame != nil && time.Since(e.lastAt) < e.cfg.CacheTTL {
-			if imageutil.DiffRatio(e.lastFrame, img, 12) < e.cfg.CacheDiffThresh {
+		if e.lastThumb != nil && time.Since(e.lastAt) < e.cfg.CacheTTL {
+			if imageutil.DiffRatio(e.lastThumb, imageutil.Downscale(img, imageutil.DiffThumbMaxSide), 12) < e.cfg.CacheDiffThresh {
 				items := make([]Item, len(e.lastItems))
 				copy(items, e.lastItems)
 				e.cacheMu.Unlock()
@@ -239,7 +241,7 @@ func (e *PPOCREngine) recognize(ctx context.Context, img *image.RGBA, limitSide 
 
 	if useCache {
 		e.cacheMu.Lock()
-		e.lastFrame = img
+		e.lastThumb = imageutil.Downscale(img, imageutil.DiffThumbMaxSide)
 		e.lastItems = make([]Item, len(items))
 		copy(e.lastItems, items)
 		e.lastAt = time.Now()
@@ -264,9 +266,12 @@ func prepareDetInput(img *image.RGBA, limitSide int) ([]float32, int, int) {
 	if origH > maxSide {
 		maxSide = origH
 	}
-	if limitSide > 0 && maxSide > limitSide {
+	switch {
+	case limitSide < 0:
+		// Native resolution: no downscale and no small-image upscale.
+	case limitSide > 0 && maxSide > limitSide:
 		ratio = float64(limitSide) / float64(maxSide)
-	} else if maxSide < 480 {
+	case maxSide < 480:
 		// Slightly upscale small cropped regions (e.g. zoom/nearby patches) so 10-12px form text stays crisp for DBNet.
 		ratio = math.Min(1.5, 640.0/float64(maxSide))
 	}
@@ -437,15 +442,12 @@ func extractDBBoxes(prob []float32, w, h, origW, origH int, thresh, boxThresh fl
 			continue
 		}
 
-		// Compute mean probability over the component bounding box (DBNet box_score_fast).
+		// Compute mean probability over the component pixels only (DBNet box_score_fast).
 		var sum float64
-		for y := minY; y <= maxY; y++ {
-			row := y * w
-			for x := minX; x <= maxX; x++ {
-				sum += float64(prob[row+x])
-			}
+		for _, idx := range queue {
+			sum += float64(prob[idx])
 		}
-		score := float32(sum / float64(bw*bh))
+		score := float32(sum / float64(len(queue)))
 		if score < boxThresh {
 			continue
 		}

@@ -2,7 +2,44 @@
 // detector, and MCP layers. It has no dependency on X11 or cgo.
 package imageutil
 
-import "image"
+import (
+	"image"
+	"math"
+
+	"golang.org/x/image/draw"
+)
+
+// DiffThumbMaxSide is the maximum side length used for frame-diff thumbnails in
+// OCR and UI-detector caches so diff cost and sampling density stay consistent
+// across screen resolutions.
+const DiffThumbMaxSide = 640
+
+// Downscale returns a newly allocated RGBA copy whose longest side is at most
+// maxSide. The copy prevents caches from aliasing caller-owned frames.
+func Downscale(src *image.RGBA, maxSide int) *image.RGBA {
+	if src == nil {
+		return nil
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return image.NewRGBA(image.Rect(0, 0, 0, 0))
+	}
+	if maxSide <= 0 {
+		maxSide = DiffThumbMaxSide
+	}
+	if w <= maxSide && h <= maxSide {
+		dst := image.NewRGBA(image.Rect(0, 0, w, h))
+		draw.Copy(dst, image.Point{}, src, b, draw.Src, nil)
+		return dst
+	}
+	scale := float64(maxSide) / float64(max(w, h))
+	nw := max(1, int(math.Round(float64(w)*scale)))
+	nh := max(1, int(math.Round(float64(h)*scale)))
+	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	draw.BiLinear.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
+	return dst
+}
 
 // DiffRatio computes a subsampled RGB diff ratio (0..1) to tolerate minor
 // flicker/cursor noise. Returns 1.0 when either frame is nil or sizes differ.

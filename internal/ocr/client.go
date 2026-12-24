@@ -74,7 +74,7 @@ type HTTPClient struct {
 	httpClient      *http.Client
 
 	cacheMu   sync.Mutex
-	lastFrame *image.RGBA
+	lastThumb *image.RGBA
 	lastItems []Item
 	lastAt    time.Time
 }
@@ -121,8 +121,8 @@ func (c *HTTPClient) Recognize(ctx context.Context, img *image.RGBA) (Result, er
 
 	if !c.disableCache {
 		c.cacheMu.Lock()
-		if c.lastFrame != nil && time.Since(c.lastAt) < c.cacheTTL {
-			if imageutil.DiffRatio(c.lastFrame, img, 12) < c.cacheDiffThresh {
+		if c.lastThumb != nil && time.Since(c.lastAt) < c.cacheTTL {
+			if imageutil.DiffRatio(c.lastThumb, imageutil.Downscale(img, imageutil.DiffThumbMaxSide), 12) < c.cacheDiffThresh {
 				items := make([]Item, len(c.lastItems))
 				copy(items, c.lastItems)
 				c.cacheMu.Unlock()
@@ -182,7 +182,7 @@ func (c *HTTPClient) Recognize(ctx context.Context, img *image.RGBA) (Result, er
 
 	if !c.disableCache {
 		c.cacheMu.Lock()
-		c.lastFrame = img
+		c.lastThumb = imageutil.Downscale(img, imageutil.DiffThumbMaxSide)
 		c.lastItems = make([]Item, len(filtered))
 		copy(c.lastItems, filtered)
 		c.lastAt = time.Now()

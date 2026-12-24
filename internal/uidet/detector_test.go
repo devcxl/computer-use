@@ -23,13 +23,28 @@ func TestDecodeYOLOChannelsFirstAndNMS(t *testing.T) {
 		// conf
 		0.90, 0.70, 0.10,
 	}
-	dets := decodeYOLO(out, []int64{1, 5, 3}, 640, 1280, 720, 0.5, 0, 140, 0.25, 0.45, 50)
+	dets, err := decodeYOLO(out, []int64{1, 5, 3}, 640, 1280, 720, 0.5, 0, 140, 0.25, 0.45, 50)
+	if err != nil {
+		t.Fatalf("decodeYOLO: %v", err)
+	}
 	if len(dets) != 1 {
 		t.Fatalf("expected 1 detection after NMS/threshold, got %d: %+v", len(dets), dets)
 	}
 	want := image.Rect(600, 340, 680, 380)
 	if dets[0].Box != want {
 		t.Fatalf("got box %v, want %v", dets[0].Box, want)
+	}
+}
+
+func TestDecodeYOLORejectsBadShape(t *testing.T) {
+	if _, err := decodeYOLO(make([]float32, 12), []int64{2, 3, 2}, 640, 1280, 720, 0.5, 0, 140, 0.25, 0.45, 50); err == nil {
+		t.Fatal("expected batch != 1 error")
+	}
+	if _, err := decodeYOLO(make([]float32, 4), []int64{1, 2, 2, 1}, 640, 1280, 720, 0.5, 0, 140, 0.25, 0.45, 50); err == nil {
+		t.Fatal("expected rank error")
+	}
+	if _, err := decodeYOLO(make([]float32, 4), []int64{1, 5, 10}, 640, 1280, 720, 0.5, 0, 140, 0.25, 0.45, 50); err == nil {
+		t.Fatal("expected truncated output error")
 	}
 }
 

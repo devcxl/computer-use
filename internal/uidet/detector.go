@@ -22,6 +22,7 @@ type Detection struct {
 	Box   image.Rectangle `json:"box"`
 	Score float64         `json:"score"`
 	Kind  string          `json:"kind"` // "icon" | "control"
+	Class int             `json:"-"`    // model class id, used for class-aware NMS
 }
 
 // Result holds all UI detections for one frame.
@@ -73,7 +74,7 @@ type ONNXDetector struct {
 	inferMu sync.Mutex
 
 	cacheMu   sync.Mutex
-	lastFrame *image.RGBA
+	lastThumb *image.RGBA
 	lastDets  []Detection
 	lastAt    time.Time
 }
@@ -120,6 +121,8 @@ func NewONNXDetector(cfg Config) (*ONNXDetector, error) {
 
 // UsingCUDA reports whether inference is running on CUDA.
 func (d *ONNXDetector) UsingCUDA() bool {
+	d.inferMu.Lock()
+	defer d.inferMu.Unlock()
 	return d.sess != nil && d.sess.UsingCUDA()
 }
 
@@ -146,8 +149,8 @@ func (d *ONNXDetector) Detect(ctx context.Context, img *image.RGBA) (Result, err
 
 	if !d.cfg.DisableCache {
 		d.cacheMu.Lock()
-		if d.lastFrame != nil && time.Since(d.lastAt) < d.cfg.CacheTTL {
-			if imageutil.DiffRatio(d.lastFrame, img, 12) < d.cfg.CacheDiffThresh {
+		if d.lastThumb != nil && time.Since(d.lastAt) < d.cfg.CacheTTL {
+			if imageutil.DiffRatio(d.lastThumb, imageutil.Downscale(img, imageutil.DiffThumbMaxSide), 12) < d.cfg.CacheDiffThresh {
 				cp := make([]Detection, len(d.lastDets))
 				copy(cp, d.lastDets)
 				d.cacheMu.Unlock()
@@ -178,11 +181,14 @@ func (d *ONNXDetector) Detect(ctx context.Context, img *image.RGBA) (Result, err
 		return Result{}, fmt.Errorf("ui detector inference: %w", err)
 	}
 
-	dets := decodeYOLO(out, shape, inSize, origW, origH, scale, padX, padY, d.cfg.ConfThresh, d.cfg.IOUThresh, d.cfg.MaxDetections)
+	dets, err := decodeYOLO(out, shape, inSize, origW, origH, scale, padX, padY, d.cfg.ConfThresh, d.cfg.IOUThresh, d.cfg.MaxDetections)
+	if err != nil {
+		return Result{}, fmt.Errorf("decode ui detector output: %w", err)
+	}
 
 	if !d.cfg.DisableCache {
 		d.cacheMu.Lock()
-		d.lastFrame = img
+		d.lastThumb = imageutil.Downscale(img, imageutil.DiffThumbMaxSide)
 		d.lastDets = make([]Detection, len(dets))
 		copy(d.lastDets, dets)
 		d.lastAt = time.Now()
@@ -282,19 +288,22 @@ func decodeYOLO(
 	confThresh float32,
 	iouThresh float64,
 	maxDet int,
-) []Detection {
-	if len(shape) != 3 || shape[0] < 1 {
-		return nil
+) ([]Detection, error) {
+	if len(shape) != 3 {
+		return nil, fmt.Errorf("unsupported output rank %d (want 3)", len(shape))
+	}
+	if shape[0] != 1 {
+		return nil, fmt.Errorf("unsupported batch size %d (want 1)", shape[0])
 	}
 	d1, d2 := int(shape[1]), int(shape[2])
 	if d1 <= 0 || d2 <= 0 || len(out) < d1*d2 {
-		return nil
+		return nil, fmt.Errorf("invalid output shape [%d,%d] for %d values", d1, d2, len(out))
 	}
 
 	var cands []Detection
 	maxArea := int(float64(origW*origH) * 0.25)
 
-	addBox := func(x0, y0, x1, y1, score float64) {
+	addBox := func(x0, y0, x1, y1, score float64, class int) {
 		// Handle normalized [0..1] outputs if an export scales boxes by inputSize.
 		if x1 <= 1.5 && y1 <= 1.5 && x0 >= -0.1 && y0 >= -0.1 {
 			x0 *= float64(inputSize)
@@ -319,6 +328,7 @@ func decodeYOLO(
 			Box:   image.Rect(ox0, oy0, ox1, oy1),
 			Score: score,
 			Kind:  kind,
+			Class: class,
 		})
 	}
 
@@ -327,9 +337,11 @@ func decodeYOLO(
 		numC, numN := d1, d2
 		for i := 0; i < numN; i++ {
 			bestScore := out[4*numN+i]
+			bestClass := 0
 			for c := 5; c < numC; c++ {
 				if v := out[c*numN+i]; v > bestScore {
 					bestScore = v
+					bestClass = c - 4
 				}
 			}
 			if bestScore < confThresh {
@@ -339,7 +351,7 @@ func decodeYOLO(
 			cy := float64(out[1*numN+i])
 			bw := float64(out[2*numN+i])
 			bh := float64(out[3*numN+i])
-			addBox(cx-bw/2, cy-bh/2, cx+bw/2, cy+bh/2, float64(bestScore))
+			addBox(cx-bw/2, cy-bh/2, cx+bw/2, cy+bh/2, float64(bestScore), bestClass)
 		}
 	} else if d2 >= 5 {
 		// Boxes-first [1, N, C].
@@ -353,25 +365,27 @@ func decodeYOLO(
 				if score < confThresh {
 					continue
 				}
-				addBox(float64(row[0]), float64(row[1]), float64(row[2]), float64(row[3]), float64(score))
+				addBox(float64(row[0]), float64(row[1]), float64(row[2]), float64(row[3]), float64(score), int(row[5]))
 				continue
 			}
 			bestScore := row[4]
+			bestClass := 0
 			for c := 5; c < numC; c++ {
 				if row[c] > bestScore {
 					bestScore = row[c]
+					bestClass = c - 4
 				}
 			}
 			if bestScore < confThresh {
 				continue
 			}
 			cx, cy, bw, bh := float64(row[0]), float64(row[1]), float64(row[2]), float64(row[3])
-			addBox(cx-bw/2, cy-bh/2, cx+bw/2, cy+bh/2, float64(bestScore))
+			addBox(cx-bw/2, cy-bh/2, cx+bw/2, cy+bh/2, float64(bestScore), bestClass)
 		}
 	}
 
 	if len(cands) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	sort.Slice(cands, func(i, j int) bool {
@@ -385,7 +399,7 @@ func decodeYOLO(
 		}
 		suppressed := false
 		for _, s := range selected {
-			if boxIOU(c.Box, s.Box) >= iouThresh {
+			if c.Class == s.Class && boxIOU(c.Box, s.Box) >= iouThresh {
 				suppressed = true
 				break
 			}
@@ -394,7 +408,7 @@ func decodeYOLO(
 			selected = append(selected, c)
 		}
 	}
-	return selected
+	return selected, nil
 }
 
 func boxIOU(a, b image.Rectangle) float64 {
