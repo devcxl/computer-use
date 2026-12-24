@@ -12,6 +12,7 @@ import (
 
 	"computer-use/internal/action"
 	"computer-use/internal/input"
+	"computer-use/internal/locate"
 	"computer-use/internal/x11"
 )
 
@@ -207,22 +208,34 @@ func (g *SafetyGate) Evaluate(act action.Action) GateDecision {
 		} else if act.Type == action.ActClickNear && act.Anchor != nil {
 			label = *act.Anchor
 		}
-		lower := strings.ToLower(strings.TrimSpace(label))
-		for _, kw := range g.cfg.ConfirmTextKeywords {
-			kwNorm := strings.ToLower(strings.TrimSpace(kw))
-			if kwNorm != "" && strings.Contains(lower, kwNorm) {
-				reason := fmt.Sprintf("semantic target %q matches high-risk keyword %q", label, kw)
-				if g.cfg.AutoDenyHigh {
-					return GateDecision{Verdict: VerdictBlock, Reason: reason}
-				}
-				return GateDecision{Verdict: VerdictConfirm, Reason: reason}
-			}
-		}
-		return GateDecision{Verdict: VerdictAllow}
+		return g.EvaluateLabel(label)
 
 	default:
 		return GateDecision{Verdict: VerdictAllow}
 	}
+}
+
+// EvaluateLabel checks a resolved semantic target label (the OCR text actually
+// matched, the AT-SPI label of the selected candidate, or the cached label of a
+// mark_id target) against the configured destructive keyword list. Labels and
+// keywords are normalized with locate.NormalizeText so full-width characters and
+// collapsed whitespace cannot bypass the check.
+func (g *SafetyGate) EvaluateLabel(label string) GateDecision {
+	normLabel := locate.NormalizeText(label)
+	if normLabel == "" {
+		return GateDecision{Verdict: VerdictAllow}
+	}
+	for _, kw := range g.cfg.ConfirmTextKeywords {
+		kwNorm := locate.NormalizeText(kw)
+		if kwNorm != "" && strings.Contains(normLabel, kwNorm) {
+			reason := fmt.Sprintf("semantic target %q matches high-risk keyword %q", label, kw)
+			if g.cfg.AutoDenyHigh {
+				return GateDecision{Verdict: VerdictBlock, Reason: reason}
+			}
+			return GateDecision{Verdict: VerdictConfirm, Reason: reason}
+		}
+	}
+	return GateDecision{Verdict: VerdictAllow}
 }
 
 func (g *SafetyGate) startLineReader() {
