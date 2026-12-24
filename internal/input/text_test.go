@@ -27,10 +27,12 @@ type fakeBackend struct {
 	keys []string
 }
 
-func (f *fakeBackend) Move(ctx context.Context, x, y int) error                                { return nil }
-func (f *fakeBackend) MouseDown(ctx context.Context, x, y int, btn MouseButton) error          { return nil }
-func (f *fakeBackend) MouseUp(ctx context.Context, x, y int, btn MouseButton) error            { return nil }
-func (f *fakeBackend) Click(ctx context.Context, x, y int, btn MouseButton, count int) error   { return nil }
+func (f *fakeBackend) Move(ctx context.Context, x, y int) error                       { return nil }
+func (f *fakeBackend) MouseDown(ctx context.Context, x, y int, btn MouseButton) error { return nil }
+func (f *fakeBackend) MouseUp(ctx context.Context, x, y int, btn MouseButton) error   { return nil }
+func (f *fakeBackend) Click(ctx context.Context, x, y int, btn MouseButton, count int) error {
+	return nil
+}
 func (f *fakeBackend) Drag(ctx context.Context, x1, y1, x2, y2 int, btn MouseButton, d time.Duration) error {
 	return nil
 }
@@ -98,5 +100,69 @@ func TestClipboardTextInjectorFastModeNoRestore(t *testing.T) {
 	}
 	if len(be.keys) != 1 || be.keys[0] != "ctrl+v" {
 		t.Fatalf("expected ctrl+v, got %v", be.keys)
+	}
+}
+
+type clearingClipboard struct {
+	fakeClipboard
+	cleared int
+}
+
+func (c *clearingClipboard) Clear(ctx context.Context) error {
+	c.cleared++
+	c.content = ""
+	c.has = false
+	return nil
+}
+
+func TestClipboardTextInjectorRestoresEmptyClipboard(t *testing.T) {
+	cb := &fakeClipboard{has: false}
+	be := &fakeBackend{}
+	inj := &ClipboardTextInjector{
+		Backend:           be,
+		Clipboard:         cb,
+		PreserveClipboard: true,
+		PrePasteWait:      time.Millisecond,
+		PasteSettle:       time.Millisecond,
+	}
+	if err := inj.TypeText(context.Background(), "secret", "Firefox"); err != nil {
+		t.Fatalf("TypeText: %v", err)
+	}
+	if len(cb.writes) != 2 || cb.writes[0] != "secret" || cb.writes[1] != "" {
+		t.Fatalf("expected injected text then clear, got %v", cb.writes)
+	}
+	if cb.content != "" {
+		t.Fatalf("clipboard should be cleared, got %q", cb.content)
+	}
+
+	cc := &clearingClipboard{}
+	inj2 := &ClipboardTextInjector{
+		Backend:           &fakeBackend{},
+		Clipboard:         cc,
+		PreserveClipboard: true,
+		PrePasteWait:      time.Millisecond,
+		PasteSettle:       time.Millisecond,
+	}
+	if err := inj2.TypeText(context.Background(), "secret", "Firefox"); err != nil {
+		t.Fatalf("TypeText: %v", err)
+	}
+	if cc.cleared != 1 {
+		t.Fatalf("expected Clear to be used for empty prior clipboard, got %d calls", cc.cleared)
+	}
+}
+
+func TestIsTerminalWindowClasses(t *testing.T) {
+	for _, class := range []string{
+		"Xfce4-terminal", "xfce4-terminal", "Alacritty", "kitty", "org.wezfurlong.wezterm",
+		"com.mitchellh.ghostty", "ghostty", "org.gnome.Console", "qterminal", "foot",
+	} {
+		if !IsTerminalWindow(class) {
+			t.Errorf("IsTerminalWindow(%q) = false, want true", class)
+		}
+	}
+	for _, class := range []string{"Firefox", "code", "Chromium", ""} {
+		if IsTerminalWindow(class) {
+			t.Errorf("IsTerminalWindow(%q) = true, want false", class)
+		}
 	}
 }

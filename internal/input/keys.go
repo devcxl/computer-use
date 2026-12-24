@@ -32,29 +32,29 @@ var keyAliases = map[string]string{
 	"super_r":   "super",
 
 	// Navigation & editing
-	"return":     "enter",
-	"cr":         "enter",
-	"kp_enter":   "enter",
-	"escape":     "esc",
-	"bs":         "backspace",
-	"back_space": "backspace",
-	"del":        "delete",
-	"ins":        "insert",
-	"pgup":       "page_up",
-	"pageup":     "page_up",
-	"prior":      "page_up",
-	"pgdn":       "page_down",
-	"pagedown":   "page_down",
-	"next":       "page_down",
-	"spc":        "space",
-	" ":          "space",
-	"arrow_up":   "up",
-	"arrow_down": "down",
-	"arrow_left": "left",
+	"return":      "enter",
+	"cr":          "enter",
+	"kp_enter":    "enter",
+	"escape":      "esc",
+	"bs":          "backspace",
+	"back_space":  "backspace",
+	"del":         "delete",
+	"ins":         "insert",
+	"pgup":        "page_up",
+	"pageup":      "page_up",
+	"prior":       "page_up",
+	"pgdn":        "page_down",
+	"pagedown":    "page_down",
+	"next":        "page_down",
+	"spc":         "space",
+	" ":           "space",
+	"arrow_up":    "up",
+	"arrow_down":  "down",
+	"arrow_left":  "left",
 	"arrow_right": "right",
-	"break":      "pause",
-	"print":      "print_screen",
-	"prtsc":      "print_screen",
+	"break":       "pause",
+	"print":       "print_screen",
+	"prtsc":       "print_screen",
 	"printscreen": "print_screen",
 
 	// Punctuation symbols
@@ -69,7 +69,6 @@ var keyAliases = map[string]string{
 	"/":  "slash",
 	"\\": "backslash",
 	"`":  "grave",
-	"plus": "equal",
 }
 
 // canonicalKeysyms maps canonical key names to X11 keysyms.
@@ -125,6 +124,7 @@ var canonicalKeysyms = map[string]uint32{
 	"slash":        0x002f,
 	"backslash":    0x005c,
 	"grave":        0x0060,
+	"plus":         0x002b, // XK_plus (usually Shift+= on US layouts)
 }
 
 func init() {

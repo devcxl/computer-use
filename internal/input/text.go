@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"computer-use/internal/ctxutil"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -62,11 +63,16 @@ func (c *XselClipboard) Read(ctx context.Context) (string, bool, error) {
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
-		// Empty clipboard or non-text owner commonly exits non-zero; treat as no prior text.
 		if tctx.Err() != nil {
 			return "", false, tctx.Err()
 		}
-		return "", false, nil
+		// xsel exits non-zero when there is no selection owner or no text; treat
+		// that as "no prior text", but surface real failures (e.g. xsel missing).
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("xsel read clipboard: %w", err)
 	}
 	return out.String(), true, nil
 }
@@ -87,21 +93,58 @@ func (c *XselClipboard) Write(ctx context.Context, text string) error {
 	return nil
 }
 
+// Clear removes the clipboard selection text (xsel -b -c).
+func (c *XselClipboard) Clear(ctx context.Context) error {
+	tctx, cancel := context.WithTimeout(ctx, c.Timeout)
+	defer cancel()
+	cmd := exec.CommandContext(tctx, c.Binary, "-b", "-c")
+	c.applyDisplayEnv(cmd)
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("xsel clear clipboard: %w", err)
+	}
+	return nil
+}
+
+// clipboardClearer is implemented by clipboards that can clear their text
+// without writing an empty string (used when restoring an empty clipboard).
+type clipboardClearer interface {
+	Clear(ctx context.Context) error
+}
+
 var defaultTerminalClasses = map[string]bool{
-	"xfce4-terminal": true,
-	"alacritty":      true,
-	"kitty":          true,
-	"xterm":          true,
-	"uxterm":         true,
-	"gnome-terminal": true,
-	"konsole":        true,
-	"wezterm":        true,
-	"foot":           true,
-	"st":             true,
-	"tilix":          true,
-	"terminator":     true,
-	"urxvt":          true,
-	"rxvt":           true,
+	"xfce4-terminal":         true,
+	"alacritty":              true,
+	"kitty":                  true,
+	"xterm":                  true,
+	"uxterm":                 true,
+	"gnome-terminal":         true,
+	"konsole":                true,
+	"wezterm":                true,
+	"foot":                   true,
+	"st":                     true,
+	"tilix":                  true,
+	"terminator":             true,
+	"urxvt":                  true,
+	"rxvt":                   true,
+	"org.wezfurlong.wezterm": true,
+	"com.mitchellh.ghostty":  true,
+	"ghostty":                true,
+	"org.gnome.console":      true,
+	"org.gnome.terminal":     true,
+	"kgx":                    true,
+	"qterminal":              true,
+	"lxterminal":             true,
+	"yakuake":                true,
+	"guake":                  true,
+	"tilda":                  true,
+	"termite":                true,
+	"contour":                true,
+	"rio":                    true,
+	"tabby":                  true,
+	"hyper":                  true,
+	"sakura":                 true,
 }
 
 // IsTerminalWindow reports whether the X11 WM_CLASS corresponds to a terminal emulator.
@@ -113,7 +156,9 @@ func IsTerminalWindow(wmClass string) bool {
 	if defaultTerminalClasses[low] {
 		return true
 	}
-	return strings.Contains(low, "terminal")
+	return strings.Contains(low, "terminal") ||
+		strings.Contains(low, "wezterm") ||
+		strings.Contains(low, "ghostty")
 }
 
 // ClipboardTextInjector implements TextInjector using clipboard paste with terminal
@@ -167,12 +212,21 @@ func (t *ClipboardTextInjector) TypeText(ctx context.Context, text string, windo
 		return err
 	}
 
-	// Ensure previous clipboard content is restored even if paste fails or ctx cancels.
-	if t.PreserveClipboard && hadPrev {
+	// Ensure previous clipboard content is restored (or cleared) even if paste
+	// fails or ctx cancels; otherwise the injected text would remain on the clipboard.
+	if t.PreserveClipboard {
 		defer func() {
 			restoreCtx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 			defer cancel()
-			_ = t.Clipboard.Write(restoreCtx, prev)
+			if hadPrev {
+				_ = t.Clipboard.Write(restoreCtx, prev)
+				return
+			}
+			if clearer, ok := t.Clipboard.(clipboardClearer); ok {
+				_ = clearer.Clear(restoreCtx)
+				return
+			}
+			_ = t.Clipboard.Write(restoreCtx, "")
 		}()
 	}
 
