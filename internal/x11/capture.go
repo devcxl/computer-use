@@ -36,15 +36,15 @@ func (c *Conn) CaptureMonitor(mon Monitor) (*image.RGBA, error) {
 		return nil, fmt.Errorf("xproto GetImage: %w", err)
 	}
 
-	img := image.NewRGBA(image.Rect(0, 0, mon.Width, mon.Height))
 	data := reply.Data
-	expected := mon.Width * mon.Height * 4
+	expected := c.pixelFmt.stride(mon.Width) * mon.Height
+	if expected <= 0 {
+		return nil, fmt.Errorf("unsupported pixel format for %dx%d capture", mon.Width, mon.Height)
+	}
 	if len(data) < expected {
 		return nil, fmt.Errorf("unexpected GetImage byte length: got %d, want >= %d (depth=%d)", len(data), expected, reply.Depth)
 	}
-
-	bgrxToRGBA(img.Pix[:expected:expected], data[:expected:expected])
-	return img, nil
+	return c.convertPixmap(data[:expected], mon.Width, mon.Height)
 }
 
 // CapturePrimary grabs the detected primary monitor.

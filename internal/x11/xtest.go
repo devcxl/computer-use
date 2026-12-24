@@ -53,6 +53,19 @@ func (b *XTestBackend) fakeMotion(x, y int) {
 	)
 }
 
+func (b *XTestBackend) fakeMotionChecked(x, y int) error {
+	return xtest.FakeInputChecked(
+		b.conn.X,
+		xproto.MotionNotify,
+		0,
+		xproto.TimeCurrentTime,
+		b.conn.Root,
+		int16(x),
+		int16(y),
+		0,
+	).Check()
+}
+
 func (b *XTestBackend) fakeButton(press bool, detail byte) {
 	evType := byte(xproto.ButtonRelease)
 	if press {
@@ -68,6 +81,23 @@ func (b *XTestBackend) fakeButton(press bool, detail byte) {
 		0,
 		0,
 	)
+}
+
+func (b *XTestBackend) fakeButtonChecked(press bool, detail byte) error {
+	evType := byte(xproto.ButtonRelease)
+	if press {
+		evType = xproto.ButtonPress
+	}
+	return xtest.FakeInputChecked(
+		b.conn.X,
+		evType,
+		detail,
+		xproto.TimeCurrentTime,
+		b.conn.Root,
+		0,
+		0,
+		0,
+	).Check()
 }
 
 func (b *XTestBackend) fakeKey(press bool, kc xproto.Keycode) {
@@ -87,6 +117,23 @@ func (b *XTestBackend) fakeKey(press bool, kc xproto.Keycode) {
 	)
 }
 
+func (b *XTestBackend) fakeKeyChecked(press bool, kc xproto.Keycode) error {
+	evType := byte(xproto.KeyRelease)
+	if press {
+		evType = xproto.KeyPress
+	}
+	return xtest.FakeInputChecked(
+		b.conn.X,
+		evType,
+		byte(kc),
+		xproto.TimeCurrentTime,
+		b.conn.Root,
+		0,
+		0,
+		0,
+	).Check()
+}
+
 func (b *XTestBackend) sync() {
 	b.conn.X.Sync()
 }
@@ -97,7 +144,9 @@ func (b *XTestBackend) Move(ctx context.Context, x, y int) error {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.fakeMotion(x, y)
+	if err := b.fakeMotionChecked(x, y); err != nil {
+		return fmt.Errorf("xtest move: %w", err)
+	}
 	b.sync()
 	return nil
 }
@@ -113,7 +162,9 @@ func (b *XTestBackend) MouseDown(ctx context.Context, x, y int, btn input.MouseB
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.fakeMotion(x, y)
-	b.fakeButton(true, detail)
+	if err := b.fakeButtonChecked(true, detail); err != nil {
+		return fmt.Errorf("xtest button press: %w", err)
+	}
 	b.sync()
 	return nil
 }
@@ -129,7 +180,9 @@ func (b *XTestBackend) MouseUp(ctx context.Context, x, y int, btn input.MouseBut
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.fakeMotion(x, y)
-	b.fakeButton(false, detail)
+	if err := b.fakeButtonChecked(false, detail); err != nil {
+		return fmt.Errorf("xtest button release: %w", err)
+	}
 	b.sync()
 	return nil
 }
@@ -146,7 +199,9 @@ func (b *XTestBackend) Click(ctx context.Context, x, y int, btn input.MouseButto
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	b.fakeMotion(x, y)
+	if err := b.fakeMotionChecked(x, y); err != nil {
+		return fmt.Errorf("xtest move: %w", err)
+	}
 	if err := ctxutil.Sleep(ctx, 5*time.Millisecond); err != nil {
 		return err
 	}
@@ -158,8 +213,11 @@ func (b *XTestBackend) Click(ctx context.Context, x, y int, btn input.MouseButto
 		b.fakeButton(true, detail)
 		errWait := ctxutil.Sleep(ctx, 12*time.Millisecond)
 		// Always release the button even if cancelled mid-click.
-		b.fakeButton(false, detail)
+		releaseErr := b.fakeButtonChecked(false, detail)
 		b.sync()
+		if releaseErr != nil {
+			return fmt.Errorf("xtest button release: %w", releaseErr)
+		}
 		if errWait != nil {
 			return errWait
 		}
@@ -172,7 +230,7 @@ func (b *XTestBackend) Click(ctx context.Context, x, y int, btn input.MouseButto
 	return nil
 }
 
-func (b *XTestBackend) Drag(ctx context.Context, x1, y1, x2, y2 int, btn input.MouseButton, duration time.Duration) error {
+func (b *XTestBackend) Drag(ctx context.Context, x1, y1, x2, y2 int, btn input.MouseButton, duration time.Duration) (retErr error) {
 	if duration <= 0 {
 		duration = 200 * time.Millisecond
 	}
@@ -194,7 +252,9 @@ func (b *XTestBackend) Drag(ctx context.Context, x1, y1, x2, y2 int, btn input.M
 	b.fakeButton(true, detail)
 	// Always release button on exit or cancellation so pointer never gets stuck pressed.
 	defer func() {
-		b.fakeButton(false, detail)
+		if err := b.fakeButtonChecked(false, detail); err != nil && retErr == nil {
+			retErr = fmt.Errorf("xtest button release: %w", err)
+		}
 		b.sync()
 	}()
 
@@ -211,7 +271,13 @@ func (b *XTestBackend) Drag(ctx context.Context, x1, y1, x2, y2 int, btn input.M
 		t := float64(i) / float64(steps)
 		cx := int(math.Round(float64(x1) + t*float64(x2-x1)))
 		cy := int(math.Round(float64(y1) + t*float64(y2-y1)))
-		b.fakeMotion(cx, cy)
+		if i == steps {
+			if err := b.fakeMotionChecked(cx, cy); err != nil {
+				return fmt.Errorf("xtest drag motion: %w", err)
+			}
+		} else {
+			b.fakeMotion(cx, cy)
+		}
 	}
 
 	return ctxutil.Sleep(ctx, 10*time.Millisecond)
@@ -244,7 +310,13 @@ func (b *XTestBackend) Scroll(ctx context.Context, x, y, dy, dx int) error {
 				return err
 			}
 			b.fakeButton(true, btn)
-			b.fakeButton(false, btn)
+			if i == n-1 {
+				if err := b.fakeButtonChecked(false, btn); err != nil {
+					return fmt.Errorf("xtest scroll: %w", err)
+				}
+			} else {
+				b.fakeButton(false, btn)
+			}
 			if i < n-1 {
 				if err := ctxutil.Sleep(ctx, 6*time.Millisecond); err != nil {
 					return err
@@ -307,9 +379,11 @@ func (b *XTestBackend) Key(ctx context.Context, combo string) error {
 		}
 		mainKC = km.Keycode
 		if km.NeedShift && !hasShift {
-			if shiftKC := b.conn.ShiftKeycode(); shiftKC != 0 {
-				modKeycodes = append(modKeycodes, shiftKC)
+			shiftKC := b.conn.ShiftKeycode()
+			if shiftKC == 0 {
+				return fmt.Errorf("key %q requires shift but no shift keycode is mapped", mainKey)
 			}
+			modKeycodes = append(modKeycodes, shiftKC)
 		}
 	}
 
@@ -333,7 +407,10 @@ func (b *XTestBackend) Key(ctx context.Context, combo string) error {
 	if mainKC != 0 {
 		b.fakeKey(true, mainKC)
 		errWait := ctxutil.Sleep(ctx, 10*time.Millisecond)
-		b.fakeKey(false, mainKC)
+		releaseErr := b.fakeKeyChecked(false, mainKC)
+		if releaseErr != nil {
+			return fmt.Errorf("xtest key release: %w", releaseErr)
+		}
 		if errWait != nil {
 			return errWait
 		}

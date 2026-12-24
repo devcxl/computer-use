@@ -2,6 +2,8 @@ package x11
 
 import (
 	"fmt"
+	"image"
+	"math/bits"
 	"sync"
 
 	"github.com/jezek/xgb"
@@ -34,6 +36,8 @@ type Conn struct {
 
 	Monitor Monitor
 
+	pixelFmt pixelFormat
+
 	atomNetActiveWindow  xproto.Atom
 	atomNetWMName        xproto.Atom
 	atomUTF8String       xproto.Atom
@@ -53,6 +57,17 @@ type Conn struct {
 	maxKey  xproto.Keycode
 	shiftKC xproto.Keycode
 	shmCap  shmCapture
+}
+
+// pixelFormat captures the root visual's pixel layout so screen captures can be
+// converted correctly on 16/24/32bpp (and 30-bit) displays.
+type pixelFormat struct {
+	bpp         int
+	scanlinePad int
+	byteOrder   byte
+	rMask       uint32
+	gMask       uint32
+	bMask       uint32
 }
 
 // Open connects to the X11 server (using DISPLAY if display is empty) and initializes
@@ -102,12 +117,148 @@ func Open(display string) (*Conn, error) {
 	}
 	c.Monitor = mon
 
+	pf, err := detectPixelFormat(setup, screen)
+	if err != nil {
+		xc.Close()
+		return nil, err
+	}
+	c.pixelFmt = pf
+
 	if err := c.RefreshKeymap(); err != nil {
 		xc.Close()
 		return nil, err
 	}
 
 	return c, nil
+}
+
+func detectPixelFormat(setup *xproto.SetupInfo, screen *xproto.ScreenInfo) (pixelFormat, error) {
+	var visual *xproto.VisualInfo
+	for _, d := range screen.AllowedDepths {
+		if d.Depth != screen.RootDepth {
+			continue
+		}
+		for i := range d.Visuals {
+			if d.Visuals[i].VisualId == screen.RootVisual {
+				visual = &d.Visuals[i]
+				break
+			}
+		}
+		if visual != nil {
+			break
+		}
+	}
+	if visual == nil {
+		return pixelFormat{}, fmt.Errorf("root visual 0x%x not found in screen depths", screen.RootVisual)
+	}
+	bpp := 0
+	pad := 32
+	for _, pf := range setup.PixmapFormats {
+		if pf.Depth == screen.RootDepth {
+			bpp = int(pf.BitsPerPixel)
+			pad = int(pf.ScanlinePad)
+			break
+		}
+	}
+	if bpp == 0 {
+		bpp = 32
+	}
+	switch bpp {
+	case 16, 24, 32:
+	default:
+		return pixelFormat{}, fmt.Errorf("unsupported root visual %d bpp (only 16/24/32 supported)", bpp)
+	}
+	if visual.RedMask == 0 || visual.GreenMask == 0 || visual.BlueMask == 0 {
+		return pixelFormat{}, fmt.Errorf("root visual has incomplete RGB masks (r=%#x g=%#x b=%#x)", visual.RedMask, visual.GreenMask, visual.BlueMask)
+	}
+	return pixelFormat{
+		bpp:         bpp,
+		scanlinePad: pad,
+		byteOrder:   setup.ImageByteOrder,
+		rMask:       visual.RedMask,
+		gMask:       visual.GreenMask,
+		bMask:       visual.BlueMask,
+	}, nil
+}
+
+func (pf pixelFormat) stride(width int) int {
+	if pf.bpp <= 0 || width <= 0 {
+		return 0
+	}
+	pad := pf.scanlinePad
+	if pad <= 0 {
+		pad = 32
+	}
+	rowBits := width * pf.bpp
+	return ((rowBits + pad - 1) / pad) * pad / 8
+}
+
+func readPixmapPixel(data []byte, bpp int, order byte) uint32 {
+	switch bpp {
+	case 2:
+		if order == xproto.ImageOrderMSBFirst {
+			return uint32(data[0])<<8 | uint32(data[1])
+		}
+		return uint32(data[0]) | uint32(data[1])<<8
+	case 3:
+		if order == xproto.ImageOrderMSBFirst {
+			return uint32(data[0])<<16 | uint32(data[1])<<8 | uint32(data[2])
+		}
+		return uint32(data[0]) | uint32(data[1])<<8 | uint32(data[2])<<16
+	default:
+		if order == xproto.ImageOrderMSBFirst {
+			return uint32(data[0])<<24 | uint32(data[1])<<16 | uint32(data[2])<<8 | uint32(data[3])
+		}
+		return uint32(data[0]) | uint32(data[1])<<8 | uint32(data[2])<<16 | uint32(data[3])<<24
+	}
+}
+
+func channel8(pixel, mask uint32) uint8 {
+	if mask == 0 {
+		return 0
+	}
+	shift := bits.TrailingZeros32(mask)
+	val := uint64((pixel & mask) >> shift)
+	maxVal := uint64(mask >> shift)
+	if maxVal == 0 {
+		return 0
+	}
+	return uint8((val*255 + maxVal/2) / maxVal)
+}
+
+// convertPixmap converts ZPixmap bytes in the connection's root visual format
+// into an RGBA image starting at (0, 0).
+func (c *Conn) convertPixmap(data []byte, w, h int) (*image.RGBA, error) {
+	pf := c.pixelFmt
+	if pf.bpp == 0 {
+		return nil, fmt.Errorf("pixel format not initialized")
+	}
+	if pf.bpp != 16 && pf.bpp != 24 && pf.bpp != 32 {
+		return nil, fmt.Errorf("unsupported pixel format %d bpp", pf.bpp)
+	}
+	if w <= 0 || h <= 0 {
+		return nil, fmt.Errorf("invalid image size %dx%d", w, h)
+	}
+	stride := pf.stride(w)
+	need := stride * h
+	if len(data) < need {
+		return nil, fmt.Errorf("pixmap data too short: got %d, want %d (%dx%d, %d bpp)", len(data), need, w, h, pf.bpp)
+	}
+	bytesPerPixel := pf.bpp / 8
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		row := data[y*stride : y*stride+stride]
+		for x := 0; x < w; x++ {
+			off := x * bytesPerPixel
+			pixel := readPixmapPixel(row[off:off+bytesPerPixel], bytesPerPixel, pf.byteOrder)
+			o := img.PixOffset(x, y)
+			img.Pix[o+0] = channel8(pixel, pf.rMask)
+			img.Pix[o+1] = channel8(pixel, pf.gMask)
+			img.Pix[o+2] = channel8(pixel, pf.bMask)
+			img.Pix[o+3] = 0xff
+		}
+	}
+	return img, nil
 }
 
 // Close releases MIT-SHM buffers and closes the underlying X11 connection.

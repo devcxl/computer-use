@@ -94,6 +94,7 @@ func (c *Conn) WatchEmergencyStop(
 	failSafeCornerPx int,
 	pollInterval time.Duration,
 	onTrigger func(reason string),
+	onError ...func(error),
 ) (func(), error) {
 	if pollInterval <= 0 {
 		pollInterval = 30 * time.Millisecond
@@ -114,6 +115,21 @@ func (c *Conn) WatchEmergencyStop(
 		defer wg.Done()
 		ticker := time.NewTicker(pollInterval)
 		defer ticker.Stop()
+		var errHandler func(error)
+		if len(onError) > 0 {
+			errHandler = onError[0]
+		}
+		lastKeyErr, lastPtrErr := "", ""
+		reportErr := func(last *string, err error) {
+			if errHandler == nil || err == nil {
+				return
+			}
+			if err.Error() == *last {
+				return
+			}
+			*last = err.Error()
+			errHandler(err)
+		}
 
 		for {
 			select {
@@ -122,20 +138,26 @@ func (c *Conn) WatchEmergencyStop(
 			case <-ticker.C:
 				if len(groups) > 0 {
 					if reply, err := xproto.QueryKeymap(c.X).Reply(); err == nil {
+						lastKeyErr = ""
 						if IsKeymapComboPressed(reply.Keys, groups) {
 							onTrigger(fmt.Sprintf("emergency hotkey %q pressed", hotkeyCombo))
 							return
 						}
+					} else {
+						reportErr(&lastKeyErr, fmt.Errorf("emergency hotkey monitor query keymap: %w", err))
 					}
 				}
 				if failSafeCornerPx > 0 {
 					if px, py, err := c.CursorPos(); err == nil {
+						lastPtrErr = ""
 						relX := px - c.Monitor.X
 						relY := py - c.Monitor.Y
 						if relX >= 0 && relX <= failSafeCornerPx && relY >= 0 && relY <= failSafeCornerPx {
 							onTrigger(fmt.Sprintf("cursor entered fail-safe corner (%d,%d)", relX, relY))
 							return
 						}
+					} else {
+						reportErr(&lastPtrErr, fmt.Errorf("emergency fail-safe monitor query pointer: %w", err))
 					}
 				}
 			}
