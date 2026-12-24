@@ -1,10 +1,12 @@
 package a11y
 
 import (
+	"context"
 	"image"
 	"testing"
 
 	"computer-use/internal/locate"
+	"computer-use/internal/x11"
 )
 
 func TestHasStateBitmask(t *testing.T) {
@@ -54,5 +56,35 @@ func TestMatchElementsAriaLabel(t *testing.T) {
 	// Relative to base (100, 50), box is (400..424, 250..274) -> center (412, 262)
 	if cand.CenterX != 412 || cand.CenterY != 262 {
 		t.Fatalf("unexpected center (%d,%d), want (412,262)", cand.CenterX, cand.CenterY)
+	}
+}
+
+func TestEffectiveFilterRect(t *testing.T) {
+	win := x11.WindowInfo{ID: 1, Bounds: &x11.WindowBounds{X: 100, Y: 100, Width: 400, Height: 300}}
+	winRect := image.Rect(100, 100, 500, 400)
+	clip := image.Rect(300, 200, 800, 600)
+	got := effectiveFilterRect(clip, win)
+	want := clip.Intersect(winRect)
+	if got != want {
+		t.Fatalf("effectiveFilterRect = %v, want %v", got, want)
+	}
+	if got := effectiveFilterRect(image.Rectangle{}, win); got != winRect {
+		t.Fatalf("empty clip should use window bounds, got %v", got)
+	}
+	if got := effectiveFilterRect(clip, x11.WindowInfo{ID: 1}); got != clip {
+		t.Fatalf("missing window bounds should use clip, got %v", got)
+	}
+	if got := effectiveFilterRect(image.Rectangle{}, x11.WindowInfo{}); !got.Empty() {
+		t.Fatalf("both empty should be empty, got %v", got)
+	}
+}
+
+func TestQueryWindowCanceledContext(t *testing.T) {
+	p := NewATSPIProvider(DefaultConfig())
+	defer p.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := p.QueryWindow(ctx, x11.WindowInfo{ID: 1}, image.Rectangle{}); err == nil {
+		t.Fatal("expected canceled context to surface an error")
 	}
 }

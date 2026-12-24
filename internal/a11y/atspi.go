@@ -89,6 +89,7 @@ type ATSPIProvider struct {
 	mu      sync.Mutex
 	sessBus *dbus.Conn
 	a11yBus *dbus.Conn
+	closed  bool
 }
 
 var _ Provider = (*ATSPIProvider)(nil)
@@ -115,6 +116,7 @@ func NewATSPIProvider(cfg Config) *ATSPIProvider {
 func (p *ATSPIProvider) Close() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.closed = true
 	var err1, err2 error
 	if p.a11yBus != nil {
 		err1 = p.a11yBus.Close()
@@ -132,23 +134,50 @@ func (p *ATSPIProvider) Close() error {
 
 func (p *ATSPIProvider) ensureConnected(ctx context.Context) (*dbus.Conn, *dbus.Conn, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if p.sessBus != nil && p.a11yBus != nil {
-		return p.sessBus, p.a11yBus, nil
+	if p.closed {
+		p.mu.Unlock()
+		return nil, nil, fmt.Errorf("atspi provider is closed")
 	}
+	if p.sessBus != nil && p.a11yBus != nil {
+		sess, a11y := p.sessBus, p.a11yBus
+		p.mu.Unlock()
+		return sess, a11y, nil
+	}
+	sess, a11y := p.sessBus, p.a11yBus
+	p.mu.Unlock()
 
-	if p.sessBus == nil {
-		conn, err := dbus.ConnectSessionBus()
+	timeout := p.cfg.Timeout
+	if timeout <= 0 {
+		timeout = 250 * time.Millisecond
+	}
+	connectCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	if sess == nil {
+		conn, err := connectWithContext(connectCtx, func() (*dbus.Conn, error) { return dbus.ConnectSessionBus() })
 		if err != nil {
 			return nil, nil, fmt.Errorf("connect session dbus: %w", err)
 		}
-		p.sessBus = conn
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			_ = conn.Close()
+			return nil, nil, fmt.Errorf("atspi provider is closed")
+		}
+		if p.sessBus == nil {
+			p.sessBus = conn
+			sess = conn
+			p.mu.Unlock()
+		} else {
+			sess = p.sessBus
+			p.mu.Unlock()
+			_ = conn.Close()
+		}
 	}
 
-	if p.a11yBus == nil {
+	if a11y == nil {
 		var addr string
-		call := p.sessBus.Object("org.a11y.Bus", "/org/a11y/bus").
+		call := sess.Object("org.a11y.Bus", "/org/a11y/bus").
 			CallWithContext(ctx, "org.a11y.Bus.GetAddress", 0)
 		if err := call.Store(&addr); err != nil {
 			return nil, nil, fmt.Errorf("query org.a11y.Bus.GetAddress: %w", err)
@@ -156,14 +185,62 @@ func (p *ATSPIProvider) ensureConnected(ctx context.Context) (*dbus.Conn, *dbus.
 		if strings.TrimSpace(addr) == "" {
 			return nil, nil, fmt.Errorf("empty AT-SPI2 bus address")
 		}
-		aConn, err := dbus.Connect(addr)
+		aConn, err := connectWithContext(connectCtx, func() (*dbus.Conn, error) { return dbus.Connect(addr) })
 		if err != nil {
 			return nil, nil, fmt.Errorf("connect AT-SPI2 bus %q: %w", addr, err)
 		}
-		p.a11yBus = aConn
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			_ = aConn.Close()
+			return nil, nil, fmt.Errorf("atspi provider is closed")
+		}
+		if p.a11yBus == nil {
+			p.a11yBus = aConn
+			a11y = aConn
+			p.mu.Unlock()
+		} else {
+			a11y = p.a11yBus
+			p.mu.Unlock()
+			_ = aConn.Close()
+		}
 	}
 
-	return p.sessBus, p.a11yBus, nil
+	return sess, a11y, nil
+}
+
+// connectWithContext runs a potentially blocking D-Bus connect in a goroutine
+// so callers can bound it with ctx. If ctx wins the race, the late connection
+// is closed when it eventually arrives.
+func connectWithContext(ctx context.Context, connect func() (*dbus.Conn, error)) (*dbus.Conn, error) {
+	type result struct {
+		conn *dbus.Conn
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		c, err := connect()
+		ch <- result{conn: c, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		go func() {
+			r := <-ch
+			if r.conn != nil {
+				_ = r.conn.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	case r := <-ch:
+		if r.err != nil {
+			return nil, r.err
+		}
+		if ctx.Err() != nil {
+			_ = r.conn.Close()
+			return nil, ctx.Err()
+		}
+		return r.conn, nil
+	}
 }
 
 // IsEnabled queries org.a11y.Status.IsEnabled on the session D-Bus.
@@ -227,20 +304,28 @@ func (p *ATSPIProvider) QueryWindow(ctx context.Context, win x11.WindowInfo, cli
 
 	targetApp, ok := findTargetApp(qCtx, bus, apps, win)
 	if !ok {
+		if err := qCtx.Err(); err != nil {
+			return nil, fmt.Errorf("atspi find target app: %w", err)
+		}
 		return nil, nil
 	}
 
 	// Pick top-level frame children of the app matching the active window (or active state).
 	frames := getChildren(qCtx, bus, targetApp)
 	if len(frames) == 0 {
+		if err := qCtx.Err(); err != nil {
+			return nil, fmt.Errorf("atspi get frames: %w", err)
+		}
 		return nil, nil
 	}
 	startNodes := selectActiveFrames(qCtx, bus, frames, win)
 
 	// Effective bounding filter: intersect clip and win.Bounds if provided.
-	filterRect := clip
-	if filterRect.Empty() && win.Bounds != nil && win.Bounds.Width > 0 && win.Bounds.Height > 0 {
-		filterRect = image.Rect(win.Bounds.X, win.Bounds.Y, win.Bounds.X+win.Bounds.Width, win.Bounds.Y+win.Bounds.Height)
+	filterRect := effectiveFilterRect(clip, win)
+	// An explicit clip that lies completely outside the active window means the
+	// query cannot match anything; an empty filterRect would otherwise mean "no filter".
+	if !clip.Empty() && win.Bounds != nil && win.Bounds.Width > 0 && win.Bounds.Height > 0 && filterRect.Empty() {
+		return nil, nil
 	}
 
 	type queueItem struct {
@@ -322,7 +407,27 @@ func (p *ATSPIProvider) QueryWindow(ctx context.Context, win x11.WindowInfo, cli
 		}
 	}
 
+	if err := qCtx.Err(); err != nil {
+		return elements, fmt.Errorf("atspi query incomplete: %w", err)
+	}
 	return elements, nil
+}
+
+// effectiveFilterRect intersects an optional clip rectangle with the active
+// window bounds so elements from other frames of the same app are never returned.
+func effectiveFilterRect(clip image.Rectangle, win x11.WindowInfo) image.Rectangle {
+	var winRect image.Rectangle
+	if win.Bounds != nil && win.Bounds.Width > 0 && win.Bounds.Height > 0 {
+		winRect = image.Rect(win.Bounds.X, win.Bounds.Y, win.Bounds.X+win.Bounds.Width, win.Bounds.Y+win.Bounds.Height)
+	}
+	switch {
+	case clip.Empty():
+		return winRect
+	case winRect.Empty():
+		return clip
+	default:
+		return clip.Intersect(winRect)
+	}
 }
 
 func findTargetApp(ctx context.Context, bus *dbus.Conn, apps []nodeRef, win x11.WindowInfo) (nodeRef, bool) {
