@@ -17,9 +17,9 @@ flowchart TD
     end
 
     subgraph Control["安全护栏与执行层"]
-        Gate["SafetyGate (黑名单热键 / 危险区 / 破坏性词 / Fail-safe)"]
+        Gate["SafetyGate (黑名单热键 / 危险区 / 破坏性词 / 解析后实际标签 / Fail-safe)"]
         Takeover["物理鼠标接管检测 (user_takeover) & 30ms 急停协程"]
-        Exec["XTestBackend (unchecked+Sync) | XselClipboard (终端特判)"]
+        Exec["XTestBackend (unchecked 批 + checked 末事件) | XselClipboard (终端特判)"]
         Wait["Waiter 自适应双阶段帧差 + nearby_targets 纠偏"]
     end
 
@@ -43,7 +43,7 @@ computer-use/
 │   │   ├── capture_shm.go          # MIT-SHM 共享内存零拷贝截屏（自动 IPC_RMID + GetImage 回退）
 │   │   ├── window.go               # _NET_ACTIVE_WINDOW / _NET_CLIENT_LIST / PID / Bounds / ActivateWindow
 │   │   ├── overlay.go              # CropNormalized、ZoomToMinMaxDim、自适应坐标网格与 Set-of-Mark 编号绘制
-│   │   ├── xtest.go                # InputBackend 的 XTEST 实现（unchecked 批发送 + Sync + defer 防卡键）
+│   │   ├── xtest.go                # InputBackend 的 XTEST 实现（unchecked 批发送 + checked 末事件 + defer 防卡键）
 │   │   └── hotkey.go               # QueryKeymap + QueryPointer 30ms 双保险急停监控
 │   ├── input/
 │   │   ├── backend.go              # InputBackend / Clipboard / TextInjector 接口解耦
@@ -105,16 +105,17 @@ computer-use/
 - **有文字按钮**：`click_text` 优先走窗口裁剪 PP-OCRv4（`DetLimitSide=1280`，宽屏未命中自动 `1600` 重试），支持字符比例插值避免长框误点；若无可见文字则自动回退 AT-SPI2 `aria-label`。
 - **无文字开关/图标**：
   - 紧贴文字标签的控件直接用 **`click_near(anchor, direction, kind)`** 一次命中；
-  - 复杂密排界面调用 `desktop_state(zoom)`（或全屏 `include_marks=true`）获得融合三源的 **`[1][2][3]` Set-of-Mark 编号**，通过 **`mark_id`** 零误差点击，且点击前自动过 `16×16` 局部指纹防过期校验。
+  - 复杂密排界面调用 `desktop_state(zoom)`（或全屏 `include_marks=true`）获得融合三源的 **`[1][2][3]` Set-of-Mark 编号**，通过 **`mark_id`** 零误差点击，且点击前自动过 `16×16` 局部指纹防过期校验；同一次 `desktop_state` 的 `marks` 与 `ui_elements` 共用唯一 ID 命名空间。
+- **解析后标签复核**：`click_text` 命中文本、`click_near` 选中控件标签与 `mark_id` 缓存标签在真正执行前还会再过一次破坏性关键词门控（标签与关键词统一经 `locate.NormalizeText` 归一化），避免查询词安全但实际目标危险。
 
 ### MIT-SHM 零拷贝截屏与并行 X11 查询
 
-- `internal/x11/capture_shm.go` 复用单块 SysV 共享内存段配合 `xgb/shm.GetImage` 避开大帧 socket 拷贝，并在 attach 后立即标记 `IPC_RMID` 保证进程异常退出不泄漏共享内存；任何环境异常自动回退 `xproto.GetImage`。
+- `internal/x11/capture_shm.go` 复用单块 SysV 共享内存段配合 `xgb/shm.GetImage` 避开大帧 socket 拷贝，并在 attach 后立即标记 `IPC_RMID` 保证进程异常退出不泄漏共享内存；抓屏按根 visual 的 RGB mask / 字节序转换（支持 16/24/32bpp 与 30-bit），任何环境异常自动回退 `xproto.GetImage`。
 - `desktop_state` 与 `desktop_sequence` 通过 goroutine 并发执行 `CursorPos`、`ActiveWindow` 与 `CapturePrimary`。
 
 ### 底层输入与文本注入解耦
 
-- `InputBackend` 仅负责原子鼠键事件（使用 unchecked `FakeInput` 批发送 + 末尾 `Sync()`，单次点击延迟大幅降低），不包含剪贴板或文本逻辑。
+- `InputBackend` 仅负责原子鼠键事件（使用 unchecked `FakeInput` 批发送 + 每批末事件 checked 检测 + `Sync()`，单次点击延迟大幅降低），不包含剪贴板或文本逻辑。
 - `TextInjector` 组合 `xsel -b` 与 `InputBackend.Key`：按活动窗口 `WM_CLASS` 自动对终端发送 `ctrl+shift+v`，其余 GUI 发送 `ctrl+v`；MCP 模式默认关闭剪贴板备份恢复（`-preserve-clipboard=false`），省去 2 次 `xsel` fork 及 `120ms` settle 等待（约 150–200ms）。
 
 ### 自适应双阶段帧差校验（`Waiter`）
@@ -129,5 +130,6 @@ computer-use/
 ## 4. 扩展边界
 
 - **单主屏约束**：通过 `xgb/randr` 定位主屏偏移与尺寸，规避多屏异构黑区坐标错位；
+- **键位映射边界**：当前键码表覆盖 X11 keymap 第 0/1 列（常见 US/Xfce 布局），不支持 AltGr 第 3 层组合；切换键盘布局后需重连进程；
 - **可插拔输入后端**：`InputBackend` 完全解耦，未来如需支持屏蔽 XTEST 的应用或迁移 Wayland，仅需新增后端实现即可；
 - 早期设计背景与里程碑可参阅仓库根目录的 [DESIGN.md](https://github.com/devcxl/computer-use/blob/main/DESIGN.md)。

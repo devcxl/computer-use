@@ -44,7 +44,7 @@ computer-use mcp [flags]
 ### `desktop_state`（只读）
 获取当前主屏状态，不改变桌面：
 - 入参：`include_screenshot`（默认 `true`）、`include_ocr`（默认 `false`；传 `zoom_*`/`crop_*` 时自动对**原生分辨率裁剪图**做 OCR，小字识别率大幅提升）、`include_marks`（传 `zoom_*`/`crop_*` 时**默认自动开启**，融合 AT-SPI2 + 原生 OCR + OmniParser `icon_detect.onnx`（未下载时回退纯 Go 视觉检测），在放大图上绘制 `[1][2][3]` Set-of-Mark 编号并返回精确 `marks` 坐标）、`include_ui`（默认 `false`，查询当前窗口 AT-SPI2 交互控件及其 `role / checked / value` 状态）、`include_clipboard`（默认 `false`，按需读取 X11 剪贴板文本，最多 8 KB）、`ocr_scope`（`window` / `screen`）、`grid`（可选覆盖 `-grid`）、**`zoom_x / zoom_y / zoom_radius`** 或 `crop_x / crop_y / crop_w / crop_h`。
-- 返回：`halted` 状态、`coord_scale`、主屏与缩放图尺寸、`view_bounds`、光标坐标、活动窗口（ID / PID / 标题 / `WM_CLASS` + **`active_window_bounds`**）、可选 `ocr` / `marks` / `ui_elements` / `clipboard`，以及 `ImageContent`（或 `file` 模式下的 `file_path`）。
+- 返回：`halted` 状态、`coord_scale`、主屏与缩放图尺寸、`view_bounds`、光标坐标、活动窗口（ID / PID / 标题 / `WM_CLASS` + **`active_window_bounds`**）、可选 `ocr` / `marks` / `ui_elements` / `clipboard`，以及 `ImageContent`（或 `file` 模式下的 `file_path`）。同一次响应中 `marks` 与 `ui_elements` 的 `id` 共用唯一命名空间（`ui_elements` 接在 `marks` 之后），`mark_id` 可直接点击任一列表中的目标。
 
 ### `desktop_sequence`（推荐：批量原子动作）
 一次提交 1~20 个连续动作（如 `[activate app="wechat", click_text "文件传输助手", type "你好", key "enter"]` 或 `[click_near anchor="无限配额" direction="right" kind="control", click_text "立即发布" expect_change=true, wait_for_change]`），大幅削减外部 LLM 往返回合：
@@ -57,7 +57,7 @@ computer-use mcp [flags]
 - `click_near` 动作：无需 `zoom` 即可直接点击文字锚点旁边的无文字开关/图标/输入框，例如 `{"type":"click_near","anchor":"无限配额","direction":"right","kind":"control"}` 或 `{"type":"click_near","anchor":"sk-","direction":"right","kind":"icon"}`。
 - `activate` 动作：通过 `app`（匹配 `WM_CLASS` / 实例 / 标题子串，取最匹配且未最小化的窗口）或 `window_id`（来自 `desktop_windows`）直接聚焦并恢复已有窗口。
 - **点空安全纠偏（`nearby_targets`）**：若点击返回 `outcome="unchanged"`，服务端不盲目乱点邻近像素，而是快速扫描点击点周边 ±130×90 px 内的控件并返回 `nearby_targets`（含 `mark_id` 与精确中心），下一轮直接按 `mark_id` 点中，无需额外 `zoom`。
-- 返回：`status`（`ok` / `blocked` / `needs_confirmation` / `loop_guard` / `not_found` / `ambiguous` / `stale_target` / `user_takeover` / `unchanged` / `halted`）、双阶段校验结果（`changed` / `unchanged` / `still_changing` / `waited` / `matched` / `timeout` / `takeover`）、可选 `ocr` / `nearby_targets`、最新窗口几何与动作后截图。
+- 返回：`status`（`ok` / `blocked` / `needs_confirmation` / `loop_guard` / `not_found` / `ambiguous` / `stale_target` / `user_takeover` / `halted`；`desktop_sequence` 另含 `unchanged` 与 `error`）、双阶段校验结果（`changed` / `unchanged` / `still_changing` / `waited` / `matched` / `timeout` / `takeover`）、可选 `ocr` / `nearby_targets`、最新窗口几何与动作后截图。单步动作无可见变化时 `status` 为 `ok` 且 `outcome` 为 `unchanged`；`error` 表示序列内部执行/校验失败并保留已完成步骤的 `step_results`。
 
 ## 3. 子命令参数参考
 
@@ -80,7 +80,7 @@ computer-use mcp [flags]
 | `-dir` | `$CU_OCR_MODEL_DIR` 或默认缓存目录 | 模型目录 |
 | `-cuda` | `true` | 优先尝试 CUDA，失败自动静默回退 CPU |
 | `-min-score` | `0.60` | 最低识别置信度阈值 |
-| `-limit-side` | `1280` | 检测缩放长边上限（传 `0` 保持原生分辨率） |
+| `-limit-side` | `1280` | 检测缩放长边上限（传 `0` 保持原生分辨率，不做缩放） |
 
 ### `computer-use ui-probe <image>`
 

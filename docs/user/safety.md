@@ -30,13 +30,13 @@
 
 相比把鼠标甩到 `(0, 0)` 触发永久熔断，日常交互中人手可能只是临时想接管鼠标修正一下位置：
 
-- 在 `desktop_sequence` 的每步之间，以及 `wait_for_change` / `expect_change` 等待期间，服务端会比对当前真实光标与上一步动作结束后的光标坐标；
+- 在 `desktop_sequence` 的每步之间，以及 `wait_for_text` / `wait_for_change` / `expect_change` 等待期间，服务端会比对当前真实光标与上一步动作结束后的光标坐标；
 - 若偏移超过 **`-takeover-thresh`**（默认 **`60 px`**，传 `0` 关闭），立即中止当前序列剩余步骤并返回 **`status: "user_takeover"`**；
 - **不触发永久 `halted` 锁**——人工操作完成后，Agent 重新观察即可平滑继续。
 
 ## 3. 确定性规则门控（`SafetyGate`）
 
-**所有动作**（包括 `click_text`、`click_near`、`mark_id` 解析出的最终屏幕坐标）在真正注入 XTEST 前都强制经过 `SafetyGate.Evaluate` 审查，绝不绕过：
+**所有动作**（包括 `click_text`、`click_near`、`mark_id` 解析出的最终屏幕坐标，以及解析后实际命中的 OCR/AT-SPI 标签或缓存 `mark_id` 标签）在真正注入 XTEST 前都强制经过 `SafetyGate` 审查，绝不绕过：
 
 ### 3.1 黑名单组合键（永久拦截，无法确认绕过）
 
@@ -59,7 +59,7 @@
 
 ### 3.3 破坏性语义按钮关键词确认（0 ms 规则护栏）
 
-当 `click_text` 或 `click_near` 的目标文本包含以下高危破坏性关键词时，同样触发 `needs_confirmation`（或 `-auto-deny-high` 直接 `blocked`）：
+当 `click_text` 命中的 OCR/AT-SPI 文本、`click_near` 选中的控件标签，或 `mark_id` 缓存的目标标签包含以下高危破坏性关键词时，同样触发 `needs_confirmation`（或 `-auto-deny-high` 直接 `blocked`）。标签与关键词统一做全角转半角、空白折叠与小写归一化，避免 `ｄｅｌｅｔｅ　ａｃｃｏｕｎｔ` 或多余空格绕过：
 
 - 中文：`彻底删除`、`永久删除`、`确认删除`、`删除账号`、`注销账号`、`注销账户`、`清空全部`、`确认支付`、`立即付款`、`确认转账`
 - 英文：`delete account`、`permanently delete`、`format disk`、`factory reset`
@@ -84,5 +84,7 @@
 
 - 会话日志目录：`0700`（仅当前用户可访问）；
 - `session.jsonl` 与截图文件：`0600`（仅当前用户可读写）；
+- 审计日志中的 `type` 输入文本与 `include_clipboard` 返回内容会脱敏为 `[REDACTED]`；`session.jsonl` 超过 10 MiB 自动轮转为 `session.jsonl.1`；
 - `desktop_state` 默认 `include_clipboard: false`，避免无意把剪贴板中的密码/密钥送进模型上下文；
-- `CU_API_KEY` 绝不写入任何日志、错误输出或报告文件。
+- `CU_API_KEY` 绝不写入任何日志、错误输出或报告文件；
+- `run` 模式开启剪贴板保护时，xsel 只能恢复文本剪贴板；非文本内容无法保留（会在注入后清理文本剪贴板）。

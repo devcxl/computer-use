@@ -41,7 +41,7 @@ flowchart TB
     subgraph Control["安全门控与执行层"]
         Gate["SafetyGate (黑名单热键 / 危险区 / 破坏性词 / Fail-safe)"]
         Watch["30ms 急停协程 (QueryKeymap) + 物理鼠标接管检测"]
-        Exec["XTestBackend (unchecked+Sync) | XselClipboard"]
+        Exec["XTestBackend (unchecked 批 + checked 末事件) | XselClipboard"]
         Wait["Waiter 自适应双阶段帧差 + nearby_targets"]
     end
 
@@ -65,8 +65,7 @@ computer-use/
 │   │   ├── capture_shm.go          # MIT-SHM 零拷贝截屏（自动 IPC_RMID + GetImage 回退）
 │   │   ├── window.go               # ActiveWindow (含 PID/Bounds)、ListWindows、ActivateWindow
 │   │   ├── overlay.go              # CropNormalized、ZoomToMinMaxDim、坐标网格、Set-of-Mark 绘制
-│   │   ├── marks.go                # 纯 Go 视觉图标/开关兜底检测
-│   │   ├── xtest.go                # InputBackend XTEST 实现（unchecked + Sync + defer 防卡键）
+│   │   ├── xtest.go                # InputBackend XTEST 实现（unchecked 批发送 + checked 末事件 + defer 防卡键）
 │   │   └── hotkey.go               # QueryKeymap + QueryPointer 30ms 急停监控
 │   ├── input/
 │   │   ├── backend.go              # InputBackend / Clipboard / TextInjector 接口
@@ -77,9 +76,14 @@ computer-use/
 │   ├── ort/
 │   │   ├── ort_cgo.go              # 共享 ONNX Runtime CGo 桥（唯一 OrtEnv，CUDA 自动回退 CPU）
 │   │   └── ort_nocgo.go            # CGO_ENABLED=0 降级 stub
+│   ├── locate/
+│   │   └── locate.go               # 纯文本匹配（Query/Candidate/Match/规范化/region/occurrence）
+│   ├── imageutil/
+│   │   └── imageutil.go            # 帧差比值、缩略图与像素小工具
+│   ├── ctxutil/
+│   │   └── sleep.go                # 可取消 Sleep
 │   ├── ocr/
 │   │   ├── ppocr.go                # PP-OCRv4 前后处理、CTC 解码与帧差缓存
-│   │   ├── match.go                # 文本规范化、精确/子串评分、字符比例 X 插值、region/occurrence 消歧
 │   │   ├── client.go               # Recognizer 接口与可选 HTTP OCR 兼容客户端
 │   │   └── download.go             # 多镜像原子化模型下载器（PP-OCRv4 + OmniParser）
 │   ├── uidet/
@@ -109,7 +113,7 @@ computer-use/
 
 ### 4.1 底层输入与文本注入解耦
 
-- `InputBackend` 仅负责原子鼠键事件（`Move`/`MouseDown`/`MouseUp`/`Click`/`Drag`/`Scroll`/`Key`），`XTestBackend` 使用 unchecked `FakeInput` 批发送并在结尾 `Sync()`，所有按下的修饰键/鼠标键由 `defer` 逆序释放防卡键。
+- `InputBackend` 仅负责原子鼠键事件（`Move`/`MouseDown`/`MouseUp`/`Click`/`Drag`/`Scroll`/`Key`），`XTestBackend` 使用 unchecked `FakeInput` 批发送并在每批末事件使用 checked 请求检测 X11 错误，所有按下的修饰键/鼠标键由 `defer` 逆序释放防卡键。
 - `TextInjector` 组合 `xsel -b` 与 `InputBackend.Key`，根据活动窗口 `WM_CLASS` 对终端自动切 `ctrl+shift+v`；MCP 模式默认 `-preserve-clipboard=false` 省去 2 次 `xsel` 备份/恢复与 `120ms` settle 等待。
 
 ### 4.2 坐标标尺与多源语义定位

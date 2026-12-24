@@ -40,6 +40,16 @@ jobs:
       - name: go vet
         run: go vet ./...
 
+      - name: gofmt
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l cmd internal)"
+          if [ -n "$unformatted" ]; then
+            echo "unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
       - name: go test (race)
         run: go test -race -count=1 ./...
 

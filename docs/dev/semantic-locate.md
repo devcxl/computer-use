@@ -24,7 +24,7 @@ flowchart TD
     C -- "mark_id" --> M["校验 window_id + 16x16 局部指纹<br/>变化 >22% 返回 stale_target"]
     C -- "click_text" --> O["PP-OCRv4 (1280 → 宽屏未命中 1600 重试)<br/>未命中自动回退 AT-SPI2 aria-label"]
     C -- "click_near" --> N["定位文字锚点 → 划出方向条带<br/>融合 AT-SPI2 + OmniParser 选第 index 个控件"]
-    M --> G["换算 X11 根坐标 → SafetyGate 门控<br/>(危险区 / 破坏性关键词 / 急停)"]
+    M --> G["换算 X11 根坐标 → SafetyGate 门控<br/>(危险区 / 实际命中标签的破坏性关键词 / 急停)"]
     O --> G
     N --> G
     G --> I["XTEST 点击 + Waiter 帧差校验<br/>若 unchanged 自动返回 nearby_targets (含 mark_id)"]
@@ -40,13 +40,13 @@ flowchart TD
 3. **`click_near` 锚点相对定位（专治开关与复制图标）**
    - 表单开关（如「无限配额」右侧开关）、表格复制图标（如 `sk-****` 右侧图标）、无占位输入框（标签右侧/下方）可直接通过 `click_near(anchor, direction, kind, index)` 一击命中，无需 `zoom`。
 4. **融合 Set-of-Mark（`marks` + `mark_id`）与局部防过期**
-   - `desktop_state` 在 `zoom_*/crop_*` 时默认自动融合 **AT-SPI2 + 原生 OCR + OmniParser ONNX**，在图上绘制不遮挡小图标的彩色 `[1][2][3]` 编号并返回 `marks`（全屏图默认 `include_marks=false`，按需传 `true` 或启动加 `-auto-marks`）；
+   - `desktop_state` 在 `zoom_*/crop_*` 时默认自动融合 **AT-SPI2 + 原生 OCR + OmniParser ONNX**，在图上绘制不遮挡小图标的彩色 `[1][2][3]` 编号并返回 `marks`（全屏图默认 `include_marks=false`，按需传 `true` 或启动加 `-auto-marks`）；同时返回的 `ui_elements` 与 `marks` 共用唯一 ID 命名空间，`mark_id` 可点击任一列表中的目标；
    - 每个 `mark_id` 附带 `window_id` 与目标中心 `16×16` RGB 指纹，点击前 `<1 ms` 校验防弹窗/滚动误点（`stale_target`），且不被状态栏时钟误触发。
 5. **点空安全纠偏（`nearby_targets`）**
    - 绝不在点击 `unchanged` 后盲目偏移乱点（防止工具栏误触「删除」），而是快速扫描点击点周边 ±130×90 px 控件并缓存为 `mark_id`，下一轮直接精准点击，省去二次 `zoom`。
 6. **帧差驱动等待与缓存**
-   - PP-OCRv4 与 OmniParser 均内置 `DiffRatio < 0.001`（TTL 30s）帧缓存；
-   - `wait_for_text` 先以 `<2 ms` 帧差监听变化，仅在首次、画面变化或每 500 ms 兜底时触发 OCR。
+   - PP-OCRv4 与 OmniParser 均内置 `DiffRatio < 0.001`（TTL 30s）帧缓存，缓存比较使用最长边 640px 的独立缩略图副本（不持有调用方帧引用，避免大屏抽样漏检与别名误命中）；
+   - `wait_for_text` 先以 `<2 ms` 帧差监听变化，仅在首次、画面变化或每 500 ms 兜底时触发 OCR；OCR 未启用或未命中时可回退 AT-SPI2 标签，等待期间同样支持物理鼠标接管让权。
 
 ## 4. MCP 语义接口速查
 
@@ -100,4 +100,4 @@ flowchart TD
 
 - **AT-SPI2 覆盖面**：GTK / Qt / Firefox 默认暴露无障碍树；Chromium / Electron 需开启 `org.a11y.Status.IsEnabled=true`（可传 `-enable-a11y` 或在 Xfce 设置开启「辅助技术」）；自定义绘制/Canvas 界面由 OmniParser + PP-OCRv4 自动覆盖。
 - **零侵入降级**：未执行 `ocr-init`（或以 `CGO_ENABLED=0` 编译）时，原有坐标点击、纯 Go 视觉 `marks` 与 AT-SPI2 均不受影响。
-- **安全不降级**：所有 OCR、OmniParser、AT-SPI2、`click_near` 与 `mark_id` 解析出的最终坐标均强制经过 `SafetyGate`（危险区 / 破坏性关键词 / 急停熔断）。
+- **安全不降级**：所有 OCR、OmniParser、AT-SPI2、`click_near` 与 `mark_id` 解析出的最终坐标及**实际命中标签**均强制经过 `SafetyGate`（危险区 / 破坏性关键词 / 急停熔断）。
