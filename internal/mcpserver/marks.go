@@ -60,7 +60,7 @@ func capturePatchFingerprint(frame *image.RGBA, cx, cy int) ([patchGridSize * pa
 	b := frame.Bounds()
 	const half = 16
 	r := image.Rect(cx-half, cy-half, cx+half, cy+half).Intersect(b)
-	if r.Dx() < 8 || r.Dy() < 8 {
+	if r.Dx() < 4 || r.Dy() < 4 {
 		return out, image.Rectangle{}, false
 	}
 	return samplePatchRect(frame, r), r, true
@@ -371,6 +371,7 @@ func (s *Server) buildWindowUIElements(
 	mon x11.Monitor,
 	win x11.WindowInfo,
 	encW, encH int,
+	idOffset int,
 ) ([]uiTarget, map[int]cachedTarget, error) {
 	if s.deps.A11y == nil {
 		return nil, nil, nil
@@ -389,7 +390,7 @@ func (s *Server) buildWindowUIElements(
 	cache := make(map[int]cachedTarget, len(elems))
 
 	for i, e := range elems {
-		id := i + 1
+		id := idOffset + i + 1
 		cx, cy := e.Center()
 		wb := &x11.WindowBounds{
 			X:      e.Box.Min.X,

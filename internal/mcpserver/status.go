@@ -18,6 +18,7 @@ const (
 	statusUnchanged         = "unchanged"
 	statusUserTakeover      = "user_takeover"
 	statusHalted            = "halted"
+	statusError             = "error"
 )
 
 // Outcome values that describe how an executed action settled.
@@ -31,7 +32,7 @@ const (
 )
 
 // targetStore holds the Set-of-Mark targets captured by the most recent state,
-// zoom, click_near, or nearby-target scan. Access is guarded by Server.execMu.
+// zoom, click_near, or nearby-target scan. Access is guarded by Server.execSem.
 type targetStore struct {
 	targets map[int]cachedTarget
 }
@@ -44,7 +45,7 @@ func (m *targetStore) Get(id int) (cachedTarget, bool) {
 }
 
 // loopGuard tracks repeated ineffective actions to stop the model from looping.
-// All methods must be called while Server.execMu is held.
+// All methods must be called while Server.execSem is held.
 type loopGuard struct {
 	consecutiveUnchanged int
 	lastUnchangedSig     string

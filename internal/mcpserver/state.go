@@ -23,8 +23,10 @@ func truncateClipboard(s string, maxBytes int) string {
 
 func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in StateInput) (*mcp.CallToolResult, any, error) {
 	start := time.Now()
-	s.execMu.Lock()
-	defer s.execMu.Unlock()
+	if err := s.acquireExec(ctx); err != nil {
+		return nil, nil, err
+	}
+	defer s.releaseExec()
 
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -78,7 +80,7 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 		defer wg.Done()
 		win, winErr = s.deps.Env.ActiveWindow()
 	}()
-	if includeImg || includeOCR || includeMarks {
+	if includeImg || includeOCR || includeMarks || includeUI {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -140,6 +142,8 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 	}
 
 	var overlayMarks []x11.OverlayBadge
+	targetCache := make(map[int]cachedTarget)
+	markCount := 0
 	if includeMarks && frame != nil {
 		targetRect := frame.Bounds()
 		maxM := 45
@@ -151,20 +155,28 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 		if len(entries) > 0 {
 			payload.Marks = entries
 			overlayMarks = overlays
-			s.targets.SetAll(cache)
+			for id, ct := range cache {
+				targetCache[id] = ct
+			}
+			markCount = len(entries)
 		}
 	}
 
 	if includeUI {
-		uiElems, uiCache, uerr := s.buildWindowUIElements(ctx, frame, mon, win, encW, encH)
+		uiElems, uiCache, uerr := s.buildWindowUIElements(ctx, frame, mon, win, encW, encH, markCount)
 		if uerr != nil {
 			s.deps.Logger.Warn("AT-SPI2 UI query failed", "err", uerr)
 		} else if len(uiElems) > 0 {
 			payload.UIElements = uiElems
-			if len(overlayMarks) == 0 && len(uiCache) > 0 {
-				s.targets.SetAll(uiCache)
+			for id, ct := range uiCache {
+				targetCache[id] = ct
 			}
 		}
+	}
+	// A state call that asked for targets always replaces the cached namespace, even
+	// when the new result is empty, so stale mark_id values cannot be clicked later.
+	if includeMarks || includeUI {
+		s.targets.SetAll(targetCache)
 	}
 
 	if includeClipboard {

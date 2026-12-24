@@ -1,9 +1,7 @@
 package mcpserver
 
 import (
-	"computer-use/internal/safety"
 	"context"
-	"errors"
 	"fmt"
 	"image"
 	"sync"
@@ -18,8 +16,10 @@ import (
 
 func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in SequenceInput) (*mcp.CallToolResult, any, error) {
 	start := time.Now()
-	s.execMu.Lock()
-	defer s.execMu.Unlock()
+	if err := s.acquireExec(ctx); err != nil {
+		return nil, nil, err
+	}
+	defer s.releaseExec()
 
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -34,10 +34,11 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 	if halted, reason := s.IsHalted(); halted {
 		msg := fmt.Sprintf("EMERGENCY STOP ACTIVE (%s). Desktop control is permanently locked for this session; stop all actions and report to the user.", reason)
 		payload := sequencePayload{
-			Status:     statusHalted,
-			Reason:     msg,
-			CoordScale: string(s.cfg.CoordScale),
-			TotalSteps: len(in.Steps),
+			Status:      statusHalted,
+			Reason:      msg,
+			CoordScale:  string(s.cfg.CoordScale),
+			TotalSteps:  len(in.Steps),
+			StepResults: []sequenceStepResult{},
 		}
 		s.writeAudit("desktop_sequence", in, payload, start)
 		return buildToolResult(payload, nil, true), nil, nil
@@ -100,32 +101,30 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 	if err := s.deps.Safety.CheckFailSafe(cx, cy, mon); err != nil {
 		s.TriggerEmergencyStop(err.Error())
 		payload := sequencePayload{
-			Status:     statusHalted,
-			Reason:     fmt.Sprintf("EMERGENCY STOP ACTIVE (%v). Stop all actions and report to the user.", err),
-			CoordScale: string(s.cfg.CoordScale),
-			TotalSteps: len(in.Steps),
-			Cursor:     s.formatCursor(cx, cy, mon, encW, encH),
+			Status:      statusHalted,
+			Reason:      fmt.Sprintf("EMERGENCY STOP ACTIVE (%v). Stop all actions and report to the user.", err),
+			CoordScale:  string(s.cfg.CoordScale),
+			TotalSteps:  len(in.Steps),
+			Cursor:      s.formatCursor(cx, cy, mon, encW, encH),
+			StepResults: []sequenceStepResult{},
 		}
 		s.writeAudit("desktop_sequence", in, payload, start)
 		return buildToolResult(payload, nil, true), nil, nil
 	}
 
-	seqTimeout := max(s.cfg.ActionTimeout, time.Duration(len(in.Steps))*5*time.Second)
-	for _, a := range normalized {
-		if (a.Type == action.ActWaitForText || a.Type == action.ActWaitForChange) && a.TimeoutMs != nil {
-			seqTimeout += time.Duration(*a.TimeoutMs) * time.Millisecond
-		}
-	}
-	if seqTimeout > 90*time.Second {
-		seqTimeout = 90 * time.Second
+	seqTimeout := estimateSequenceBudget(normalized, in.Steps, defaultStepDelay, s.cfg.ActionTimeout)
+	if seqTimeout > maxSequenceBudget {
+		return nil, nil, fmt.Errorf("desktop_sequence estimated duration %s exceeds the %s limit; split it into smaller sequences",
+			seqTimeout.Round(time.Second), maxSequenceBudget)
 	}
 	ec, halted, reason := s.beginExecContext(ctx, seqTimeout)
 	if halted {
 		payload := sequencePayload{
-			Status:     statusHalted,
-			Reason:     fmt.Sprintf("EMERGENCY STOP ACTIVE (%s). Stop all actions and report to the user.", reason),
-			CoordScale: string(s.cfg.CoordScale),
-			TotalSteps: len(in.Steps),
+			Status:      statusHalted,
+			Reason:      fmt.Sprintf("EMERGENCY STOP ACTIVE (%s). Stop all actions and report to the user.", reason),
+			CoordScale:  string(s.cfg.CoordScale),
+			TotalSteps:  len(in.Steps),
+			StepResults: []sequenceStepResult{},
 		}
 		s.writeAudit("desktop_sequence", in, payload, start)
 		return buildToolResult(payload, nil, true), nil, nil
@@ -144,6 +143,7 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 	var lastExecuted action.Action
 	var lastStepFrame *image.RGBA
 	var botCursor *image.Point
+	lastPreCursor := image.Pt(-1, -1)
 	hasExecuted := false
 
 	for i, act := range normalized {
@@ -154,6 +154,7 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 			break
 		}
 		if curCX, curCY, err := s.deps.Env.CursorPos(); err == nil {
+			lastPreCursor = image.Pt(curCX-mon.X, curCY-mon.Y)
 			if err := s.deps.Safety.CheckFailSafe(curCX, curCY, mon); err != nil {
 				s.TriggerEmergencyStop(err.Error())
 				payload.Status = statusHalted
@@ -213,7 +214,16 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 			waitAfter:         false,
 		})
 		if err != nil {
-			return nil, nil, fmt.Errorf("execute sequence step %d: %w", i, err)
+			if halted, reason := s.stepHalted(actCtx); halted {
+				payload.Status = statusHalted
+				payload.Reason = fmt.Sprintf("EMERGENCY STOP TRIGGERED at step %d (%s). Stop all actions and report to the user.", i, reason)
+				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: statusHalted, Reason: reason})
+				goto finalize
+			}
+			payload.Status = statusError
+			payload.Reason = fmt.Sprintf("step %d error: %v", i, err)
+			results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: statusError, Reason: err.Error()})
+			goto finalize
 		}
 
 		if res.Halted {
@@ -277,9 +287,7 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 		if act.Type == action.ActClickText || act.Type == action.ActClickNear {
 			lastStepFrame = stepFrame
 		}
-		if execAct.Type == action.ActActivate {
-			botCursor = nil
-		} else if postX, postY, cerr := s.deps.Env.CursorPos(); cerr == nil {
+		if postX, postY, cerr := s.deps.Env.CursorPos(); cerr == nil {
 			pt := image.Pt(postX, postY)
 			botCursor = &pt
 		}
@@ -297,7 +305,19 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 		if step.ExpectChange && stepBeforeFrame != nil {
 			checkTimeout := 600
 			checkAct := action.Action{Type: action.ActWaitForChange, TimeoutMs: &checkTimeout}
-			changed, takeoverReason, afterFrame, afterWin, _, _ := s.executeWaitForChange(actCtx, stepBeforeFrame, checkAct, mon, stepBeforeWin, botCursor)
+			changed, takeoverReason, afterFrame, afterWin, _, werr := s.executeWaitForChange(actCtx, stepBeforeFrame, checkAct, mon, stepBeforeWin, botCursor)
+			if werr != nil {
+				if halted, reason := s.stepHalted(actCtx); halted {
+					payload.Status = statusHalted
+					payload.Reason = fmt.Sprintf("EMERGENCY STOP TRIGGERED during step %d verification (%s). Stop all actions and report to the user.", i, reason)
+					results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: statusHalted, Reason: reason})
+					goto finalize
+				}
+				payload.Status = statusError
+				payload.Reason = fmt.Sprintf("step %d verification failed: %v", i, werr)
+				results = append(results, sequenceStepResult{Index: i, Action: act.Signature(), Status: statusError, Reason: payload.Reason})
+				goto finalize
+			}
 			curWin = afterWin
 			lastStepFrame = afterFrame
 			if takeoverReason != "" {
@@ -330,12 +350,14 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 				select {
 				case <-actCtx.Done():
 					t.Stop()
-					if halted, reason := s.IsHalted(); halted || errors.Is(context.Cause(actCtx), safety.ErrEmergencyStop) {
+					if halted, reason := s.stepHalted(actCtx); halted {
 						payload.Status = statusHalted
 						payload.Reason = fmt.Sprintf("EMERGENCY STOP TRIGGERED after step %d (%s). Stop all actions and report to the user.", i, reason)
 						goto finalize
 					}
-					return nil, nil, context.Cause(actCtx)
+					payload.Status = statusError
+					payload.Reason = fmt.Sprintf("step %d delay cancelled: %v", i, context.Cause(actCtx))
+					goto finalize
 				case <-t.C:
 				}
 			}
@@ -366,36 +388,52 @@ finalize:
 		s.guard.Reset()
 	} else if payload.Status != statusOK {
 		// Sequence aborted early (e.g. stale_target, unchanged expect_change, user_takeover, not_found, blocked).
-		postFrame = lastStepFrame
+		// Always try to return the current screen instead of the frame captured before the sequence.
+		postFrame, _ = s.deps.Env.CapturePrimary()
 		if postFrame == nil {
-			postFrame, _ = s.deps.Env.CapturePrimary()
+			postFrame = lastStepFrame
 		}
-		postWin = curWin
+		if postFrame == nil {
+			postFrame = preFrame
+		}
+		if w, werr := s.deps.Env.ActiveWindow(); werr == nil {
+			postWin = w
+		}
 	} else if hasExecuted {
 		if lastExecuted.Type == action.ActWait {
 			payload.Outcome = outcomeWaited
 			postFrame, _ = s.deps.Env.CapturePrimary()
 			postWin, _ = s.deps.Env.ActiveWindow()
 		} else {
-			waitRes, err := agent.VerifyAfterAction(actCtx, s.deps.Env, s.deps.Waiter, preFrame, preWin, lastExecuted, mon)
+			waitRes, err := agent.VerifyAfterAction(actCtx, s.deps.Env, s.deps.Waiter, preFrame, preWin, lastExecuted, mon, lastPreCursor)
 			if err != nil {
-				if halted, reason := s.IsHalted(); halted || errors.Is(context.Cause(actCtx), safety.ErrEmergencyStop) {
+				if halted, reason := s.stepHalted(actCtx); halted {
 					payload.Status = statusHalted
 					payload.Reason = fmt.Sprintf("EMERGENCY STOP TRIGGERED during verification (%s). Stop all actions and report to the user.", reason)
-					s.writeAudit("desktop_sequence", in, payload, start)
-					return buildToolResult(payload, nil, true), nil, nil
+				} else {
+					payload.Status = statusError
+					payload.Reason = fmt.Sprintf("wait after sequence: %v", err)
 				}
-				return nil, nil, fmt.Errorf("wait after sequence: %w", err)
-			}
-			postFrame = waitRes.PostFrame
-			postWin = waitRes.PostWindow
-			payload.Outcome = string(waitRes.Outcome)
-			payload.PrePostRatio = waitRes.PrePostRatio
-			payload.WindowChanged = waitRes.WindowChanged
-			payload.WaitMs = waitRes.ElapsedMs
+				postFrame, _ = s.deps.Env.CapturePrimary()
+				if postFrame == nil {
+					postFrame = preFrame
+				}
+				if w, werr := s.deps.Env.ActiveWindow(); werr == nil {
+					postWin = w
+				}
+			} else {
+				postFrame = waitRes.PostFrame
+				postWin = waitRes.PostWindow
+				payload.Outcome = string(waitRes.Outcome)
+				payload.PrePostRatio = waitRes.PrePostRatio
+				payload.WindowChanged = waitRes.WindowChanged
+				payload.WaitMs = waitRes.ElapsedMs
 
-			if waitRes.Outcome != agent.OutcomeUnchanged {
-				s.guard.Reset()
+				if waitRes.Outcome != agent.OutcomeUnchanged {
+					s.guard.Reset()
+				} else {
+					s.guard.RecordUnchanged(lastExecuted.Signature())
+				}
 			}
 		}
 	} else {
@@ -431,5 +469,39 @@ finalize:
 	}
 
 	s.writeAudit("desktop_sequence", in, payload, start)
-	return buildToolResult(payload, imgContent, false), nil, nil
+	isErr := payload.Status == statusHalted || payload.Status == statusError
+	return buildToolResult(payload, imgContent, isErr), nil, nil
+}
+
+const maxSequenceBudget = 15 * time.Minute
+
+// estimateSequenceBudget returns a generous upper bound for the whole sequence so the
+// per-call context deadline never cancels valid waits/delays before their own timeouts.
+func estimateSequenceBudget(normalized []action.Action, steps []SequenceStep, defaultDelay, base time.Duration) time.Duration {
+	budget := base
+	const perStepOverhead = 2 * time.Second
+	for i, act := range normalized {
+		budget += perStepOverhead
+		switch act.Type {
+		case action.ActWait:
+			if act.DurationMs != nil {
+				budget += time.Duration(*act.DurationMs) * time.Millisecond
+			}
+		case action.ActWaitForText, action.ActWaitForChange:
+			if act.TimeoutMs != nil {
+				budget += time.Duration(*act.TimeoutMs) * time.Millisecond
+			}
+		}
+		if i < len(normalized)-1 && act.Type != action.ActWait {
+			delay := defaultDelay
+			if steps[i].DelayMs != nil {
+				delay = time.Duration(*steps[i].DelayMs) * time.Millisecond
+			}
+			budget += delay
+		}
+		if steps[i].ExpectChange && act.Type != action.ActWaitForText && act.Type != action.ActWaitForChange {
+			budget += 600*time.Millisecond + time.Second
+		}
+	}
+	return budget
 }

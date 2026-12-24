@@ -15,8 +15,10 @@ import (
 
 func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in ActionInput) (*mcp.CallToolResult, any, error) {
 	start := time.Now()
-	s.execMu.Lock()
-	defer s.execMu.Unlock()
+	if err := s.acquireExec(ctx); err != nil {
+		return nil, nil, err
+	}
+	defer s.releaseExec()
 
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err

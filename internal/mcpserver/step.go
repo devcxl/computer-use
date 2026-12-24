@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"strings"
 	"time"
 
 	"computer-use/internal/action"
@@ -62,8 +63,7 @@ func (r stepResult) failed() bool {
 // gateStepAction evaluates an action against the safety policy and translates a
 // block/confirm verdict into a stepFailure. It is shared by the standalone gate
 // check in desktop_action and the per-step gate inside runStep.
-func (s *Server) gateStepAction(act action.Action, confirmDangerZone bool) *stepFailure {
-	gate := s.deps.Safety.Evaluate(act)
+func (s *Server) gateVerdict(gate safety.GateDecision, confirmDangerZone bool) *stepFailure {
 	switch gate.Verdict {
 	case safety.VerdictBlock:
 		return &stepFailure{
@@ -88,6 +88,18 @@ func (s *Server) gateStepAction(act action.Action, confirmDangerZone bool) *step
 		}
 	}
 	return nil
+}
+
+func (s *Server) gateStepAction(act action.Action, confirmDangerZone bool) *stepFailure {
+	return s.gateVerdict(s.deps.Safety.Evaluate(act), confirmDangerZone)
+}
+
+// gateLabel applies the destructive-keyword policy to a resolved target label.
+func (s *Server) gateLabel(label string, confirmDangerZone bool) *stepFailure {
+	if strings.TrimSpace(label) == "" {
+		return nil
+	}
+	return s.gateVerdict(s.deps.Safety.EvaluateLabel(label), confirmDangerZone)
 }
 
 // stepHalted reports whether the emergency-stop latch or the stop cause fired.
@@ -121,8 +133,10 @@ func (s *Server) runStep(ctx context.Context, req stepRequest) (stepResult, erro
 	}
 
 	// Local pixel fingerprint stale check for mark_id clicks.
+	markLabel := ""
 	if req.markID != nil {
 		if cm, ok := s.targets.Get(*req.markID); ok {
+			markLabel = cm.entry.Text
 			if stale, staleReason := isTargetStale(req.frame, req.win, cm); stale {
 				px, py := action.NormToScreen(cm.nx, cm.ny, req.mon.X, req.mon.Y, req.mon.Width, req.mon.Height)
 				res.Status = statusStaleTarget
@@ -135,6 +149,10 @@ func (s *Server) runStep(ctx context.Context, req stepRequest) (stepResult, erro
 	}
 
 	if fail := s.gateStepAction(req.act, req.confirmDangerZone); fail != nil {
+		res.Status, res.Reason, res.Hint = fail.Status, fail.Reason, fail.Hint
+		return res, nil
+	}
+	if fail := s.gateLabel(markLabel, req.confirmDangerZone); fail != nil {
 		res.Status, res.Reason, res.Hint = fail.Status, fail.Reason, fail.Hint
 		return res, nil
 	}
@@ -165,7 +183,7 @@ func (s *Server) runStep(ctx context.Context, req stepRequest) (stepResult, erro
 		return res, nil
 
 	case action.ActWaitForText:
-		matched, ocrInfo, lastFrame, lastWin, elapsedMs, err := s.executeWaitForText(ctx, req.frame, req.act, req.mon, req.win, req.encW, req.encH)
+		matched, ocrInfo, takeoverReason, lastFrame, lastWin, elapsedMs, err := s.executeWaitForText(ctx, req.frame, req.act, req.mon, req.win, req.cursor, req.encW, req.encH)
 		if err != nil {
 			if halted, reason := s.stepHalted(ctx); halted {
 				return haltedStep("wait_for_text", reason), nil
@@ -174,9 +192,15 @@ func (s *Server) runStep(ctx context.Context, req stepRequest) (stepResult, erro
 		}
 		res.OCR = ocrInfo
 		res.PostFrame, res.PostWin, res.WaitMs = lastFrame, lastWin, elapsedMs
-		if matched {
+		switch {
+		case takeoverReason != "":
+			res.Status = statusUserTakeover
+			res.Outcome = outcomeTakeover
+			res.Reason = takeoverReason
+			res.Hint = "The human user moved the pointer. Pause automation and re-observe before continuing."
+		case matched:
 			res.Outcome = outcomeMatched
-		} else {
+		default:
 			res.Status = statusNotFound
 			res.Outcome = outcomeTimeout
 			res.Reason = fmt.Sprintf("timed out waiting for text %q after %d ms", *req.act.Text, elapsedMs)
@@ -187,9 +211,13 @@ func (s *Server) runStep(ctx context.Context, req stepRequest) (stepResult, erro
 
 	// Semantic actions resolve to concrete click coordinates before execution.
 	execAct := req.act
+	resolvedLabel := ""
 	if req.act.Type == action.ActClickText || req.act.Type == action.ActClickNear {
 		loc, err := s.resolveSemanticAction(ctx, req.act, req.frame, req.mon, req.win, req.encW, req.encH)
 		if err != nil {
+			if halted, reason := s.stepHalted(ctx); halted {
+				return haltedStep("locate", reason), nil
+			}
 			return res, fmt.Errorf("%s locate: %w", req.act.Type, err)
 		}
 		res.OCR = loc.Info
@@ -202,10 +230,16 @@ func (s *Server) runStep(ctx context.Context, req stepRequest) (stepResult, erro
 		}
 		execAct = loc.Action
 		res.ExecAction = execAct
+		resolvedLabel = loc.TargetLabel
 	}
 
 	// Always gate the resolved coordinates before executing.
 	if fail := s.gateStepAction(execAct, req.confirmDangerZone); fail != nil {
+		res.Status, res.Reason, res.Hint = fail.Status, fail.Reason, fail.Hint
+		return res, nil
+	}
+	// Gate the actual matched/candidate label, not just the caller's query/anchor.
+	if fail := s.gateLabel(resolvedLabel, req.confirmDangerZone); fail != nil {
 		res.Status, res.Reason, res.Hint = fail.Status, fail.Reason, fail.Hint
 		return res, nil
 	}

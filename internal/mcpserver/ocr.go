@@ -48,10 +48,11 @@ type locateFailure struct {
 // into a concrete coordinate action. Info/Nearby are returned even on failure
 // so callers can attach them to the payload.
 type locateResult struct {
-	Action  action.Action
-	Info    *ocrLocateInfo
-	Nearby  []uiTarget
-	Failure *locateFailure
+	Action      action.Action
+	Info        *ocrLocateInfo
+	Nearby      []uiTarget
+	Failure     *locateFailure
+	TargetLabel string // actual matched/candidate label for post-resolution safety gating
 }
 
 func (r locateResult) ok() bool { return r.Failure == nil }
@@ -401,7 +402,7 @@ func (s *Server) resolveClickText(
 		Scope:       scan.Scope,
 		Cached:      scan.Cached,
 	}
-	return locateResult{Action: resolved, Info: info}, nil
+	return locateResult{Action: resolved, Info: info, TargetLabel: cand.Item.Text}, nil
 }
 
 // executeWaitForText polls using cheap DiffRatio gating (<2ms) and only invokes the OCR
@@ -412,10 +413,11 @@ func (s *Server) executeWaitForText(
 	act action.Action,
 	mon x11.Monitor,
 	initialWin x11.WindowInfo,
+	botCursor *image.Point,
 	encW, encH int,
-) (matched bool, info *ocrLocateInfo, lastFrame *image.RGBA, lastWin x11.WindowInfo, elapsedMs int64, err error) {
-	if s.deps.OCR == nil {
-		return false, nil, initialFrame, initialWin, 0, fmt.Errorf("OCR is not enabled (run 'computer-use ocr-init' once and restart MCP, or pass -ocr-url)")
+) (matched bool, info *ocrLocateInfo, takeoverReason string, lastFrame *image.RGBA, lastWin x11.WindowInfo, elapsedMs int64, err error) {
+	if s.deps.OCR == nil && s.deps.A11y == nil {
+		return false, nil, "", initialFrame, initialWin, 0, fmt.Errorf("OCR is not enabled (run 'computer-use ocr-init' once and restart MCP, or pass -ocr-url)")
 	}
 
 	start := time.Now()
@@ -431,19 +433,50 @@ func (s *Server) executeWaitForText(
 	var lastOCRAt time.Time
 
 	checkOnce := func() (bool, *ocrLocateInfo, error) {
-		scan, err := s.runOCR(ctx, curFrame, mon, curWin, act.Scope)
-		if err != nil {
-			return false, nil, err
-		}
-		lastOCRFrame = curFrame
-		lastOCRAt = time.Now()
-
-		cand, cands, matchErr := ocr.Match(scan.Items, scan.ImgW, scan.ImgH, ocr.Query{
+		query := ocr.Query{
 			Text:       *act.Text,
 			MatchMode:  act.MatchMode,
 			Region:     act.Region,
 			Occurrence: act.Occurrence,
-		})
+		}
+		var (
+			scan     ocrScanResult
+			cand     locate.Candidate
+			cands    []locate.Candidate
+			matchErr error
+		)
+		if s.deps.OCR != nil {
+			var err error
+			scan, err = s.runOCR(ctx, curFrame, mon, curWin, act.Scope)
+			if err != nil {
+				return false, nil, err
+			}
+			lastOCRFrame = curFrame
+			lastOCRAt = time.Now()
+			cand, cands, matchErr = ocr.Match(scan.Items, scan.ImgW, scan.ImgH, query)
+		} else {
+			matchErr = &ocr.NotFoundError{QueryText: *act.Text}
+		}
+
+		var nfFallback *locate.NotFoundError
+		if (s.deps.OCR == nil || errors.As(matchErr, &nfFallback)) && s.deps.A11y != nil {
+			if elems, aErr := s.deps.A11y.QueryWindow(ctx, curWin, image.Rectangle{}); aErr == nil && len(elems) > 0 {
+				baseRect := image.Rect(mon.X, mon.Y, mon.X+curFrame.Bounds().Dx(), mon.Y+curFrame.Bounds().Dy())
+				offX, offY := 0, 0
+				if curWin.Bounds != nil && curWin.Bounds.Width > 0 && curWin.Bounds.Height > 0 && strings.ToLower(strings.TrimSpace(act.Scope)) != "screen" {
+					baseRect = image.Rect(curWin.Bounds.X, curWin.Bounds.Y, curWin.Bounds.X+curWin.Bounds.Width, curWin.Bounds.Y+curWin.Bounds.Height)
+					offX = curWin.Bounds.X - mon.X
+					offY = curWin.Bounds.Y - mon.Y
+				}
+				aCand, aCands, aMatchErr := a11y.Match(elems, baseRect, query)
+				if aMatchErr == nil || !errors.As(aMatchErr, &nfFallback) {
+					scan = ocrScanResult{Scope: "a11y", ImgW: baseRect.Dx(), ImgH: baseRect.Dy(), OffX: offX, OffY: offY}
+					cand = aCand
+					cands = aCands
+					matchErr = aMatchErr
+				}
+			}
+		}
 		if matchErr == nil {
 			entry := s.formatOCRCandidate(cand, scan.OffX, scan.OffY, mon, encW, encH)
 			cCopy := entry.Center
@@ -481,7 +514,7 @@ func (s *Server) executeWaitForText(
 
 	ok, lastInfo, err := checkOnce()
 	if err != nil || ok {
-		return ok, lastInfo, curFrame, curWin, time.Since(start).Milliseconds(), err
+		return ok, lastInfo, "", curFrame, curWin, time.Since(start).Milliseconds(), err
 	}
 
 	for time.Now().Before(deadline) {
@@ -493,22 +526,30 @@ func (s *Server) executeWaitForText(
 		select {
 		case <-ctx.Done():
 			tm.Stop()
-			return false, lastInfo, curFrame, curWin, time.Since(start).Milliseconds(), ctx.Err()
+			return false, lastInfo, "", curFrame, curWin, time.Since(start).Milliseconds(), ctx.Err()
 		case <-tm.C:
+		}
+
+		if botCursor != nil && s.cfg.TakeoverThresh > 0 {
+			if cx, cy, cerr := s.deps.Env.CursorPos(); cerr == nil {
+				if reason := checkTakeoverDelta(cx, cy, *botCursor, s.cfg.TakeoverThresh); reason != "" {
+					return false, lastInfo, reason, curFrame, curWin, time.Since(start).Milliseconds(), nil
+				}
+			}
 		}
 
 		f, ferr := s.deps.Env.CapturePrimary()
 		if ferr != nil {
-			return false, lastInfo, curFrame, curWin, time.Since(start).Milliseconds(), ferr
+			return false, lastInfo, "", curFrame, curWin, time.Since(start).Milliseconds(), ferr
 		}
 		w, _ := s.deps.Env.ActiveWindow()
-		winChanged := w.ID != curWin.ID || w.Title != curWin.Title
+		winChanged := agent.WindowChanged(curWin, w)
 		curFrame = f
 		curWin = w
 
 		// Gate expensive OCR behind cheap <2ms DiffRatio or 500ms fallback tick.
 		if !winChanged && time.Since(lastOCRAt) < 500*time.Millisecond {
-			if agent.DiffRatio(lastOCRFrame, curFrame, image.Rectangle{}, 12) < 0.001 {
+			if agent.DiffRatioRects(lastOCRFrame, curFrame, 12) < 0.001 {
 				continue
 			}
 		}
@@ -518,9 +559,9 @@ func (s *Server) executeWaitForText(
 			lastInfo = info
 		}
 		if err != nil || ok {
-			return ok, lastInfo, curFrame, curWin, time.Since(start).Milliseconds(), err
+			return ok, lastInfo, "", curFrame, curWin, time.Since(start).Milliseconds(), err
 		}
 	}
 
-	return false, lastInfo, curFrame, curWin, time.Since(start).Milliseconds(), nil
+	return false, lastInfo, "", curFrame, curWin, time.Since(start).Milliseconds(), nil
 }

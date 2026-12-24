@@ -23,20 +23,23 @@ import (
 
 // Server exposes X11 desktop perception and atomic actions over MCP.
 type Server struct {
-	cfg      Config
-	deps     Dependencies
-	mcpSrv   *mcp.Server
-	logFile  *os.File
-	logMu    sync.Mutex
-	tempDir  string
-	tempMu   sync.Mutex
-	auditSeq atomic.Int64
-	frameSeq atomic.Int64
+	cfg           Config
+	deps          Dependencies
+	mcpSrv        *mcp.Server
+	logFile       *os.File
+	logPath       string
+	logMu         sync.Mutex
+	auditMaxBytes int64
+	tempDir       string
+	tempMu        sync.Mutex
+	auditSeq      atomic.Int64
+	frameSeq      atomic.Int64
 
-	// execMu serializes desktop actions and captures so parallel LLM tool calls never collide.
-	execMu sync.Mutex
+	// execSem serializes desktop actions and captures so parallel LLM tool calls never collide.
+	// It is a 1-slot channel so waiters can abort promptly when their context is cancelled.
+	execSem chan struct{}
 
-	// Loop-guard counters & cached Set-of-Mark targets (protected by execMu).
+	// Loop-guard counters & cached Set-of-Mark targets (protected by execSem).
 	guard   loopGuard
 	targets targetStore
 
@@ -103,15 +106,18 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:  cfg,
-		deps: deps,
+		cfg:           cfg,
+		deps:          deps,
+		auditMaxBytes: defaultAuditMaxBytes,
 	}
+	s.execSem = make(chan struct{}, 1)
 
 	if cfg.LogDir != "" {
 		if err := os.MkdirAll(cfg.LogDir, 0o700); err != nil {
 			return nil, fmt.Errorf("create mcp log dir %q: %w", cfg.LogDir, err)
 		}
-		f, err := os.OpenFile(filepath.Join(cfg.LogDir, "session.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		s.logPath = filepath.Join(cfg.LogDir, "session.jsonl")
+		f, err := os.OpenFile(s.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			return nil, fmt.Errorf("open mcp audit log: %w", err)
 		}
@@ -286,8 +292,10 @@ func (s *Server) windowManager() (windowManager, error) {
 
 func (s *Server) handleWindows(ctx context.Context, _ *mcp.CallToolRequest, in WindowsInput) (*mcp.CallToolResult, any, error) {
 	start := time.Now()
-	s.execMu.Lock()
-	defer s.execMu.Unlock()
+	if err := s.acquireExec(ctx); err != nil {
+		return nil, nil, err
+	}
+	defer s.releaseExec()
 
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -335,6 +343,20 @@ func (s *Server) handleWindows(ctx context.Context, _ *mcp.CallToolRequest, in W
 	}
 	s.writeAudit("desktop_windows", in, payload, start)
 	return buildToolResult(payload, nil, false), nil, nil
+}
+
+// acquireExec waits for the serialized desktop execution slot or for ctx to end.
+func (s *Server) acquireExec(ctx context.Context) error {
+	select {
+	case s.execSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Server) releaseExec() {
+	<-s.execSem
 }
 
 func (s *Server) executeAction(ctx context.Context, act action.Action, mon x11.Monitor, win x11.WindowInfo) error {
@@ -767,21 +789,148 @@ func (s *Server) saveFrameFile(data []byte, tag string) (string, error) {
 }
 
 func (s *Server) writeAudit(tool string, in any, res any, start time.Time) {
+	entry := auditEntry{
+		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+		Seq:       s.auditSeq.Add(1),
+		Tool:      tool,
+		Input:     sanitizeAuditInput(in),
+		Result:    sanitizeAuditResult(res),
+		ElapsedMs: time.Since(start).Milliseconds(),
+	}
+	b, err := json.Marshal(entry)
+	if err != nil {
+		s.warn("marshal mcp audit entry failed", "tool", tool, "err", err)
+		return
+	}
+	b = append(b, '\n')
+
 	s.logMu.Lock()
 	defer s.logMu.Unlock()
 	if s.logFile == nil {
 		return
 	}
-	entry := auditEntry{
-		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
-		Seq:       s.auditSeq.Add(1),
-		Tool:      tool,
-		Input:     in,
-		Result:    res,
-		ElapsedMs: time.Since(start).Milliseconds(),
+	if err := s.rotateAuditLocked(int64(len(b))); err != nil {
+		s.warn("rotate mcp audit log failed", "err", err)
 	}
-	if b, err := json.Marshal(entry); err == nil {
-		_, _ = s.logFile.Write(append(b, '\n'))
+	if s.logFile == nil {
+		return
+	}
+	if _, err := s.logFile.Write(b); err != nil {
+		s.warn("write mcp audit log failed", "tool", tool, "err", err)
+	}
+}
+
+const defaultAuditMaxBytes = 10 << 20
+
+func (s *Server) warn(msg string, args ...any) {
+	if s.deps.Logger != nil {
+		s.deps.Logger.Warn(msg, args...)
+	}
+}
+
+// rotateAuditLocked rotates session.jsonl to session.jsonl.1 when the next entry
+// would exceed auditMaxBytes. The caller must hold logMu.
+func (s *Server) rotateAuditLocked(next int64) error {
+	if s.logFile == nil || s.logPath == "" || s.auditMaxBytes <= 0 {
+		return nil
+	}
+	st, err := s.logFile.Stat()
+	if err != nil {
+		return err
+	}
+	if st.Size()+next <= s.auditMaxBytes {
+		return nil
+	}
+	if err := s.logFile.Close(); err != nil {
+		return err
+	}
+	s.logFile = nil
+	backup := s.logPath + ".1"
+	_ = os.Remove(backup)
+	if err := os.Rename(s.logPath, backup); err != nil {
+		if f, oerr := os.OpenFile(s.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); oerr == nil {
+			s.logFile = f
+		}
+		return err
+	}
+	f, err := os.OpenFile(s.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	s.logFile = f
+	return nil
+}
+
+func redactedTextPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	masked := "[REDACTED]"
+	return &masked
+}
+
+func sanitizeActionInput(v ActionInput) ActionInput {
+	if strings.EqualFold(strings.TrimSpace(v.Type), string(action.ActType)) {
+		v.Text = redactedTextPtr(v.Text)
+	}
+	return v
+}
+
+func sanitizeSequenceInput(v SequenceInput) SequenceInput {
+	out := v
+	steps := make([]SequenceStep, len(v.Steps))
+	copy(steps, v.Steps)
+	for i := range steps {
+		if strings.EqualFold(strings.TrimSpace(steps[i].Type), string(action.ActType)) {
+			steps[i].Text = redactedTextPtr(steps[i].Text)
+		}
+	}
+	out.Steps = steps
+	return out
+}
+
+func sanitizeAuditInput(in any) any {
+	switch v := in.(type) {
+	case ActionInput:
+		return sanitizeActionInput(v)
+	case *ActionInput:
+		if v == nil {
+			return nil
+		}
+		return sanitizeActionInput(*v)
+	case SequenceInput:
+		return sanitizeSequenceInput(v)
+	case *SequenceInput:
+		if v == nil {
+			return nil
+		}
+		return sanitizeSequenceInput(*v)
+	default:
+		return in
+	}
+}
+
+func sanitizeAuditResult(res any) any {
+	redactClipboard := func(p *string) *string {
+		if p == nil {
+			return nil
+		}
+		masked := "[REDACTED]"
+		return &masked
+	}
+	switch v := res.(type) {
+	case statePayload:
+		v.Clipboard = redactClipboard(v.Clipboard)
+		return v
+	case *statePayload:
+		if v == nil {
+			return nil
+		}
+		out := *v
+		out.Clipboard = redactClipboard(out.Clipboard)
+		return out
+	default:
+		return res
 	}
 }
 

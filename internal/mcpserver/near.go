@@ -249,6 +249,14 @@ func (s *Server) resolveClickNear(
 	ctr := boxCenter(picked.cropBox)
 	nx := max(0.0, min(1.0, float64(offX+ctr.X)/fw))
 	ny := max(0.0, min(1.0, float64(offY+ctr.Y)/fh))
+	if act.OffsetX != nil {
+		nx += *act.OffsetX
+	}
+	if act.OffsetY != nil {
+		ny += *act.OffsetY
+	}
+	nx = max(0.0, min(1.0, nx))
+	ny = max(0.0, min(1.0, ny))
 
 	clickType := action.ActClick
 	switch act.Button {
@@ -280,7 +288,7 @@ func (s *Server) resolveClickNear(
 		Box:         bm,
 		Scope:       anchorInfo.Scope,
 	}
-	return locateResult{Action: resolved, Info: info}, nil
+	return locateResult{Action: resolved, Info: info, TargetLabel: picked.text}, nil
 }
 
 func buildDirectionalStrip(anchor, bound image.Rectangle, direction string) image.Rectangle {
@@ -423,14 +431,14 @@ func (s *Server) executeWaitForChange(
 		curFrame = f
 		curWin = w
 
-		winChanged := w.ID != initialWin.ID || w.Title != initialWin.Title
-		if winChanged || agent.DiffRatio(initialFrame, curFrame, image.Rectangle{}, 12) >= 0.005 {
+		winChanged := agent.WindowChanged(initialWin, w)
+		if winChanged || agent.DiffRatioRects(initialFrame, curFrame, 12) >= 0.005 {
 			// Brief settle capture so caller doesn't see a half-painted frame.
 			tm2 := time.NewTimer(120 * time.Millisecond)
 			select {
 			case <-ctx.Done():
 				tm2.Stop()
-				return true, "", curFrame, curWin, time.Since(start).Milliseconds(), nil
+				return false, "", curFrame, curWin, time.Since(start).Milliseconds(), ctx.Err()
 			case <-tm2.C:
 			}
 			if sf, serr := s.deps.Env.CapturePrimary(); serr == nil {

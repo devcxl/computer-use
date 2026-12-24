@@ -28,7 +28,7 @@ type Config struct {
 	ImageMode      string            // inline (default) | file
 	GridOverlay    bool              // Default: false (can also be toggled per-call)
 	AutoMarks      bool              // Default: false (if true, full-screen desktop_state also draws Set-of-Mark badges)
-	TakeoverThresh int               // Pixels of unexpected pointer movement triggering user_takeover (0 = default 60, <0 disables)
+	TakeoverThresh int               // Pixels of unexpected pointer movement triggering user_takeover (0 = default 60, <0 disables; CLI maps 0 to -1 to disable)
 	AutoDenyHigh   bool              // If true, never allow confirm_danger_zone override
 	ActionTimeout  time.Duration     // Default: 20s per tool call
 	LogDir         string            // Optional directory for session.jsonl & file-mode frames
@@ -105,8 +105,8 @@ type ActionParams struct {
 	Scope      string   `json:"scope,omitempty" jsonschema:"OCR scope for click_text/click_near/wait_for_text: window (default) or screen."`
 	Region     string   `json:"region,omitempty" jsonschema:"Optional region filter for click_text/click_near/wait_for_text: top, bottom, left, right, or center."`
 	Occurrence *int     `json:"occurrence,omitempty" jsonschema:"Match index when multiple occurrences exist (0=first, -1=last). Omit to fail safely on ambiguity."`
-	OffsetX    *float64 `json:"offset_x,omitempty" jsonschema:"Optional X offset in coord_scale added to matched text center."`
-	OffsetY    *float64 `json:"offset_y,omitempty" jsonschema:"Optional Y offset in coord_scale added to matched text center."`
+	OffsetX    *float64 `json:"offset_x,omitempty" jsonschema:"Optional X offset in coord_scale added to the matched text/target center (click_text/click_near)."`
+	OffsetY    *float64 `json:"offset_y,omitempty" jsonschema:"Optional Y offset in coord_scale added to the matched text/target center (click_text/click_near)."`
 	Button     string   `json:"button,omitempty" jsonschema:"Mouse button for click_text/click_near: left (default), double, or right."`
 	TimeoutMs  *int     `json:"timeout_ms,omitempty" jsonschema:"Timeout in ms for wait_for_text/wait_for_change (default 5000, max 30000)."`
 	Reason     string   `json:"reason,omitempty" jsonschema:"Brief description of intent for audit logging."`
@@ -252,13 +252,13 @@ type actionPayload struct {
 type sequenceStepResult struct {
 	Index  int            `json:"index"`
 	Action string         `json:"action"`
-	Status string         `json:"status"` // statusOK | statusBlocked | statusNeedsConfirmation | statusNotFound | statusAmbiguous | statusHalted
+	Status string         `json:"status"` // statusOK | statusBlocked | statusNeedsConfirmation | statusNotFound | statusAmbiguous | statusHalted | statusError
 	Reason string         `json:"reason,omitempty"`
 	OCR    *ocrLocateInfo `json:"ocr,omitempty"`
 }
 
 type sequencePayload struct {
-	Status             string               `json:"status"` // statusOK | statusBlocked | statusNeedsConfirmation | statusNotFound | statusAmbiguous | statusStaleTarget | statusUnchanged | statusUserTakeover | statusHalted
+	Status             string               `json:"status"` // statusOK | statusBlocked | statusNeedsConfirmation | statusNotFound | statusAmbiguous | statusStaleTarget | statusUnchanged | statusUserTakeover | statusHalted | statusError
 	Outcome            string               `json:"outcome,omitempty"`
 	Reason             string               `json:"reason,omitempty"`
 	Hint               string               `json:"hint,omitempty"`
