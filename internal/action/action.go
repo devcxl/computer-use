@@ -5,12 +5,24 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unicode/utf8"
 
 	"computer-use/internal/input"
 )
 
 // ActionType enumerates all supported desktop actions.
 type ActionType string
+
+// RunnerSupported reports whether the action type can be executed by the
+// standalone run-mode loop (which has no semantic-locate pipeline).
+func (t ActionType) RunnerSupported() bool {
+	switch t {
+	case ActClick, ActDoubleClick, ActRightClick, ActDrag, ActScroll, ActKey, ActType, ActWait, ActDone, ActFail:
+		return true
+	default:
+		return false
+	}
+}
 
 const (
 	ActClick         ActionType = "click"
@@ -489,4 +501,14 @@ func (a Action) Signature() string {
 		fmt.Fprintf(&b, ":occ=%d", *a.Occurrence)
 	}
 	return b.String()
+}
+
+// Redacted returns a copy safe for logs and audit files: typed text is replaced
+// with a length marker so secrets typed by the model are not persisted.
+func (a Action) Redacted() Action {
+	if a.Type == ActType && a.Text != nil {
+		mask := fmt.Sprintf("[REDACTED %d chars]", utf8.RuneCountInString(*a.Text))
+		a.Text = &mask
+	}
+	return a
 }
