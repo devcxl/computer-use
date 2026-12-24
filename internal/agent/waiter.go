@@ -94,20 +94,23 @@ func NewWaiter(cfg WaitConfig) *Waiter {
 	if cfg.ChangedRatioThresh <= 0 {
 		cfg.ChangedRatioThresh = def.ChangedRatioThresh
 	}
-	if cfg.CursorMaskRadius < 0 {
+	if cfg.CursorMaskRadius == 0 {
+		cfg.CursorMaskRadius = def.CursorMaskRadius
+	} else if cfg.CursorMaskRadius < 0 {
 		cfg.CursorMaskRadius = 0
 	}
 	return &Waiter{Cfg: cfg}
 }
 
 // WaitAfterAction waits for UI stability and determines whether the action took effect.
-// cursorRelX, cursorRelY are cursor coordinates relative to the captured monitor (or <0 to disable mask).
+// preCursor and postCursor are cursor coordinates relative to the captured
+// monitor; negative coordinates disable that cursor's mask.
 func (w *Waiter) WaitAfterAction(
 	ctx context.Context,
 	preFrame *image.RGBA,
 	preWin x11.WindowInfo,
 	act action.Action,
-	cursorRelX, cursorRelY int,
+	preCursor, postCursor image.Point,
 	sample Sampler,
 ) (WaitResult, error) {
 	start := time.Now()
@@ -130,10 +133,15 @@ func (w *Waiter) WaitAfterAction(
 		return WaitResult{}, err
 	}
 
-	var ignoreRect image.Rectangle
-	if w.Cfg.CursorMaskRadius > 0 && cursorRelX >= 0 && cursorRelY >= 0 {
-		r := w.Cfg.CursorMaskRadius
-		ignoreRect = image.Rect(cursorRelX-r, cursorRelY-r, cursorRelX+r, cursorRelY+r)
+	var ignoreRects []image.Rectangle
+	if w.Cfg.CursorMaskRadius > 0 {
+		for _, c := range []image.Point{preCursor, postCursor} {
+			if c.X < 0 || c.Y < 0 {
+				continue
+			}
+			r := w.Cfg.CursorMaskRadius
+			ignoreRects = append(ignoreRects, image.Rect(c.X-r, c.Y-r, c.X+r, c.Y+r))
+		}
 	}
 
 	prevFrame, lastWin, err := sample()
@@ -161,7 +169,7 @@ func (w *Waiter) WaitAfterAction(
 			return WaitResult{}, err
 		}
 
-		stepRatio := DiffRatio(prevFrame, curFrame, ignoreRect, w.Cfg.PixelDeltaThreshold)
+		stepRatio := DiffRatioRects(prevFrame, curFrame, w.Cfg.PixelDeltaThreshold, ignoreRects...)
 		prevFrame = curFrame
 		lastWin = curWin
 
@@ -177,8 +185,8 @@ func (w *Waiter) WaitAfterAction(
 	}
 
 	// Stage B: determine effectiveness against preFrame & preWin.
-	prePostRatio := DiffRatio(preFrame, prevFrame, ignoreRect, w.Cfg.PixelDeltaThreshold)
-	winChanged := lastWin.ID != preWin.ID || lastWin.Title != preWin.Title
+	prePostRatio := DiffRatioRects(preFrame, prevFrame, w.Cfg.PixelDeltaThreshold, ignoreRects...)
+	winChanged := WindowChanged(preWin, lastWin)
 
 	outcome := OutcomeUnchanged
 	if !stabilized {
@@ -198,9 +206,15 @@ func (w *Waiter) WaitAfterAction(
 	}, nil
 }
 
-// DiffRatio returns the fraction [0, 1] of pixels differing by at least pixelDelta in any RGB channel,
-// excluding pixels inside ignoreRect.
+// DiffRatio returns the fraction [0, 1] of pixels differing by at least pixelDelta
+// in any RGB channel, excluding pixels inside ignoreRect.
 func DiffRatio(a, b *image.RGBA, ignoreRect image.Rectangle, pixelDelta uint8) float64 {
+	return DiffRatioRects(a, b, pixelDelta, ignoreRect)
+}
+
+// DiffRatioRects returns the fraction [0, 1] of pixels differing by at least
+// pixelDelta in any RGB channel, excluding pixels inside any ignoreRects.
+func DiffRatioRects(a, b *image.RGBA, pixelDelta uint8, ignoreRects ...image.Rectangle) float64 {
 	if a == nil || b == nil {
 		return 1.0
 	}
@@ -211,7 +225,12 @@ func DiffRatio(a, b *image.RGBA, ignoreRect image.Rectangle, pixelDelta uint8) f
 		return 1.0
 	}
 
-	hasIgnore := !ignoreRect.Empty()
+	var activeRects []image.Rectangle
+	for _, r := range ignoreRects {
+		if !r.Empty() {
+			activeRects = append(activeRects, r)
+		}
+	}
 	delta := int(pixelDelta)
 	// Subsample proportionally to ~640px width (e.g. step=4 on 2560x1440, step=2 on 1280x720)
 	// so diffing a 1440p/4K frame takes <2ms without allocating a thumbnail copy.
@@ -221,9 +240,15 @@ func DiffRatio(a, b *image.RGBA, ignoreRect image.Rectangle, pixelDelta uint8) f
 	for y := 0; y < h; y += step {
 		aRow := y * a.Stride
 		bRow := y * b.Stride
-		inIgnoreY := hasIgnore && y >= ignoreRect.Min.Y && y < ignoreRect.Max.Y
 		for x := 0; x < w; x += step {
-			if inIgnoreY && x >= ignoreRect.Min.X && x < ignoreRect.Max.X {
+			ignored := false
+			for _, r := range activeRects {
+				if x >= r.Min.X && x < r.Max.X && y >= r.Min.Y && y < r.Max.Y {
+					ignored = true
+					break
+				}
+			}
+			if ignored {
 				continue
 			}
 			total++
@@ -258,4 +283,15 @@ func absDiff(a, b int) int {
 		return a - b
 	}
 	return b - a
+}
+
+// WindowChanged reports whether the active window changed between two samples.
+// A zero ID means the query failed or there is no active window; such samples
+// are treated as "no change" so transient lookup failures cannot produce a
+// false "changed" verdict when frames are identical.
+func WindowChanged(pre, post x11.WindowInfo) bool {
+	if pre.ID == 0 || post.ID == 0 {
+		return false
+	}
+	return pre.ID != post.ID || pre.Title != post.Title
 }

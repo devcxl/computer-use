@@ -39,6 +39,10 @@ func (e *StepExecutor) ExecuteStep(
 	preFrame *image.RGBA,
 	waitAfter bool,
 ) (StepExecResult, error) {
+	preCursor := image.Pt(-1, -1)
+	if preX, preY, err := e.Env.CursorPos(); err == nil {
+		preCursor = image.Pt(preX-mon.X, preY-mon.Y)
+	}
 	exec := e.Execute
 	if exec == nil {
 		exec = func(ctx context.Context, act action.Action, mon x11.Monitor, win x11.WindowInfo) error {
@@ -54,7 +58,7 @@ func (e *StepExecutor) ExecuteStep(
 	if act.Type == action.ActWait {
 		return StepExecResult{WaitedAction: true}, nil
 	}
-	waitRes, err := VerifyAfterAction(ctx, e.Env, e.Waiter, preFrame, win, act, mon)
+	waitRes, err := VerifyAfterAction(ctx, e.Env, e.Waiter, preFrame, win, act, mon, preCursor)
 	if err != nil {
 		return StepExecResult{}, fmt.Errorf("verify after %s: %w", act.Type, err)
 	}

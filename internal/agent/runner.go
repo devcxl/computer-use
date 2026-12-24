@@ -133,8 +133,13 @@ func (r *Runner) Run(ctx context.Context, task string) (RunReport, error) {
 		if logFile == nil {
 			return
 		}
-		if b, err := json.Marshal(entry); err == nil {
-			_, _ = logFile.Write(append(b, '\n'))
+		b, err := json.Marshal(entry)
+		if err != nil {
+			log.Warn("marshal step log failed", "err", err)
+			return
+		}
+		if _, err := logFile.Write(append(b, '\n')); err != nil {
+			log.Warn("write step log failed", "err", err)
 		}
 	}
 
@@ -199,7 +204,10 @@ func (r *Runner) Run(ctx context.Context, task string) (RunReport, error) {
 				ext = "png"
 			}
 			frameFile = fmt.Sprintf("step_%03d_pre.%s", step, ext)
-			_ = os.WriteFile(filepath.Join(cfg.LogDir, frameFile), imgBytes, 0o600)
+			if werr := os.WriteFile(filepath.Join(cfg.LogDir, frameFile), imgBytes, 0o600); werr != nil {
+				log.Warn("write frame file failed", "path", frameFile, "err", werr)
+				frameFile = ""
+			}
 		}
 
 		windowHistory := history
@@ -220,6 +228,11 @@ func (r *Runner) Run(ctx context.Context, task string) (RunReport, error) {
 			ImageWidth:  imgW,
 			ImageHeight: imgH,
 		})
+		// Accumulate usage before the error check: a JSON-repair call that fails still
+		// consumed the first model request.
+		report.TotalUsage.PromptTokens += decResp.Usage.PromptTokens
+		report.TotalUsage.CompletionTokens += decResp.Usage.CompletionTokens
+		report.TotalUsage.TotalTokens += decResp.Usage.TotalTokens
 		if err != nil {
 			cause := ctxCauseOrErr(ctx, err)
 			report.StopReason = classifyCancel(ctx, cause)
@@ -234,16 +247,13 @@ func (r *Runner) Run(ctx context.Context, task string) (RunReport, error) {
 		nextHint = ""
 
 		report.Steps = step
-		report.TotalUsage.PromptTokens += decResp.Usage.PromptTokens
-		report.TotalUsage.CompletionTokens += decResp.Usage.CompletionTokens
-		report.TotalUsage.TotalTokens += decResp.Usage.TotalTokens
 
 		act := decResp.Action
 		entry := StepLog{
 			Timestamp:    time.Now().UTC().Format(time.RFC3339Nano),
 			Step:         step,
 			Window:       preWin,
-			Action:       act,
+			Action:       act.Redacted(),
 			VLMUsage:     decResp.Usage,
 			VLMLatencyMs: decResp.LatencyMs,
 			FrameFile:    frameFile,
@@ -251,7 +261,7 @@ func (r *Runner) Run(ctx context.Context, task string) (RunReport, error) {
 
 		log.Info("step decision",
 			"step", step,
-			"action", act.Signature(),
+			"action", act.Redacted().Signature(),
 			"thought", act.Thought,
 			"window", preWin.WMClass,
 		)

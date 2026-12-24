@@ -19,15 +19,20 @@ func VerifyAfterAction(
 	preWin x11.WindowInfo,
 	act action.Action,
 	mon x11.Monitor,
+	preCursor ...image.Point,
 ) (WaitResult, error) {
+	pre := image.Pt(-1, -1)
+	if len(preCursor) > 0 {
+		pre = preCursor[0]
+	}
 	postCX, postCY, _ := env.CursorPos()
 	return waiter.WaitAfterAction(
 		ctx,
 		preFrame,
 		preWin,
 		act,
-		postCX-mon.X,
-		postCY-mon.Y,
+		pre,
+		image.Pt(postCX-mon.X, postCY-mon.Y),
 		func() (*image.RGBA, x11.WindowInfo, error) {
 			f, err := env.CapturePrimary()
 			if err != nil {
