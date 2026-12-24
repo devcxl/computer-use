@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -193,6 +194,157 @@ func TestOpenAIClientFallbackAndRetry(t *testing.T) {
 
 		if _, err := cli.NextAction(context.Background(), DecisionRequest{Task: "t", Step: 1, MaxSteps: 1, ImageBytes: []byte{1}}); err == nil {
 			t.Fatalf("expected upstream 500 error during repair to propagate, got nil")
+		}
+	})
+}
+
+func TestOpenAIClientRetryClassificationAndURL(t *testing.T) {
+	doneResp := `{"choices":[{"message":{"content":"{\"type\":\"done\"}"}}],"usage":{"total_tokens":7}}`
+
+	t.Run("2xx_bad_json_is_not_retried", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"not json"}}]}`))
+		}))
+		defer srv.Close()
+		cli, err := NewOpenAIClient(OpenAIConfig{BaseURL: srv.URL, Model: "m", MaxRetries: 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cli.retryBaseBackoff = time.Millisecond
+		resp, err := cli.NextAction(context.Background(), DecisionRequest{Task: "t", Step: 1, MaxSteps: 1, ImageBytes: []byte{1}})
+		if err != nil {
+			t.Fatalf("expected graceful fail, got %v", err)
+		}
+		if resp.Action.Type != action.ActFail {
+			t.Fatalf("expected fail action, got %q", resp.Action.Type)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected exactly initial + repair calls (2), got %d", calls.Load())
+		}
+	})
+
+	t.Run("400_is_not_retried", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"bad request"}}`))
+		}))
+		defer srv.Close()
+		cli, _ := NewOpenAIClient(OpenAIConfig{BaseURL: srv.URL, Model: "m", MaxRetries: 3})
+		cli.retryBaseBackoff = time.Millisecond
+		if _, err := cli.NextAction(context.Background(), DecisionRequest{Task: "t", Step: 1, MaxSteps: 1, ImageBytes: []byte{1}}); err == nil {
+			t.Fatal("expected 400 error")
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected 1 call, got %d", calls.Load())
+		}
+	})
+
+	t.Run("500_retried_then_success", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`oops`))
+				return
+			}
+			_, _ = w.Write([]byte(doneResp))
+		}))
+		defer srv.Close()
+		cli, _ := NewOpenAIClient(OpenAIConfig{BaseURL: srv.URL, Model: "m", MaxRetries: 2})
+		cli.retryBaseBackoff = time.Millisecond
+		resp, err := cli.NextAction(context.Background(), DecisionRequest{Task: "t", Step: 1, MaxSteps: 1, ImageBytes: []byte{1}})
+		if err != nil || resp.Action.Type != action.ActDone {
+			t.Fatalf("expected done after retry, err=%v action=%q", err, resp.Action.Type)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected 2 calls, got %d", calls.Load())
+		}
+	})
+
+	t.Run("base_url_query_preserved", func(t *testing.T) {
+		var gotPath, gotQuery string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath, gotQuery = r.URL.Path, r.URL.RawQuery
+			_, _ = w.Write([]byte(doneResp))
+		}))
+		defer srv.Close()
+		cli, err := NewOpenAIClient(OpenAIConfig{BaseURL: srv.URL + "/v1?api-version=2024", Model: "m"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cli.NextAction(context.Background(), DecisionRequest{Task: "t", Step: 1, MaxSteps: 1, ImageBytes: []byte{1}}); err != nil {
+			t.Fatalf("NextAction: %v", err)
+		}
+		if gotPath != "/v1/chat/completions" || gotQuery != "api-version=2024" {
+			t.Fatalf("got path=%q query=%q", gotPath, gotQuery)
+		}
+	})
+
+	t.Run("api_error_sanitized_and_truncated", func(t *testing.T) {
+		long := strings.Repeat("x", 2000)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"bad key\n` + long + `"}}`))
+		}))
+		defer srv.Close()
+		cli, _ := NewOpenAIClient(OpenAIConfig{BaseURL: srv.URL, Model: "m", MaxRetries: 0})
+		_, err := cli.NextAction(context.Background(), DecisionRequest{Task: "t", Step: 1, MaxSteps: 1, ImageBytes: []byte{1}})
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "\n") {
+			t.Fatalf("error message must not contain newlines: %q", msg)
+		}
+		if len(msg) > 700 {
+			t.Fatalf("error message too long: %d bytes", len(msg))
+		}
+		if !strings.Contains(msg, "bad key") {
+			t.Fatalf("expected provider message in error, got %q", msg)
+		}
+	})
+
+	t.Run("usage_kept_when_repair_fails", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"not json"}}],"usage":{"total_tokens":10}}`))
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`upstream`))
+		}))
+		defer srv.Close()
+		cli, _ := NewOpenAIClient(OpenAIConfig{BaseURL: srv.URL, Model: "m", MaxRetries: 0})
+		resp, err := cli.NextAction(context.Background(), DecisionRequest{Task: "t", Step: 1, MaxSteps: 1, ImageBytes: []byte{1}})
+		if err == nil {
+			t.Fatal("expected repair failure")
+		}
+		if resp.Usage.TotalTokens != 10 {
+			t.Fatalf("expected first-call usage 10, got %+v", resp.Usage)
+		}
+	})
+
+	t.Run("invalid_coord_scale_rejected", func(t *testing.T) {
+		if _, err := NewOpenAIClient(OpenAIConfig{BaseURL: "http://127.0.0.1:1", Model: "m", CoordScale: "bogus"}); err == nil {
+			t.Fatal("expected invalid coord scale error")
+		}
+	})
+
+	t.Run("helpers", func(t *testing.T) {
+		if d := parseRetryAfter("2"); d != 2*time.Second {
+			t.Fatalf("parseRetryAfter(2) = %s", d)
+		}
+		ep, err := chatEndpoint("https://example.com/v1?api-version=1")
+		if err != nil || ep != "https://example.com/v1/chat/completions?api-version=1" {
+			t.Fatalf("chatEndpoint = %q err=%v", ep, err)
+		}
+		if got := endpointForLog("https://example.com/v1?key=secret"); strings.Contains(got, "secret") {
+			t.Fatalf("endpointForLog leaked query: %q", got)
 		}
 	})
 }
