@@ -182,20 +182,27 @@ func (g *SafetyGate) Evaluate(act action.Action) GateDecision {
 		}
 		return GateDecision{Verdict: VerdictAllow}
 
-	case action.ActDrag:
-		if act.X != nil && act.Y != nil && act.EndX != nil && act.EndY != nil {
-			for _, z := range g.cfg.DangerZones {
-				if z.Contains(*act.X, *act.Y) || z.Contains(*act.EndX, *act.EndY) {
+	case action.ActDrag, action.ActStroke:
+		points := make([]action.Point, 0, len(act.Points)+2)
+		if act.X != nil && act.Y != nil {
+			points = append(points, action.Point{X: *act.X, Y: *act.Y})
+		}
+		points = append(points, act.Points...)
+		if act.EndX != nil && act.EndY != nil {
+			points = append(points, action.Point{X: *act.EndX, Y: *act.EndY})
+		}
+		label := "drag"
+		if act.Type == action.ActStroke {
+			label = "stroke"
+		}
+		for _, z := range g.cfg.DangerZones {
+			for _, p := range points {
+				if z.Contains(p.X, p.Y) {
+					reason := fmt.Sprintf("%s intersects danger zone %q", label, z.Name)
 					if g.cfg.AutoDenyHigh {
-						return GateDecision{
-							Verdict: VerdictBlock,
-							Reason:  fmt.Sprintf("drag intersects danger zone %q", z.Name),
-						}
+						return GateDecision{Verdict: VerdictBlock, Reason: reason}
 					}
-					return GateDecision{
-						Verdict: VerdictConfirm,
-						Reason:  fmt.Sprintf("drag intersects danger zone %q", z.Name),
-					}
+					return GateDecision{Verdict: VerdictConfirm, Reason: reason}
 				}
 			}
 		}

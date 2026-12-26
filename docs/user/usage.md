@@ -37,6 +37,12 @@
 
 > 用 computer-use 看一下当前窗口的表单，告诉我有哪些输入框，先不要填。
 
+### 打开应用
+
+> 用 computer-use 打开百度网盘，看看有没有登录。
+
+AI 会先用 `desktop_apps` 查到 `baidunetdisk`，再用 `launch` 动作打开（已打开则直接切到现有窗口）；需要输入文字时可指定 `window_id` 防止焦点跑到别的窗口。
+
 ### 连续操作（一次提交多个步骤）
 
 如果你熟悉 MCP，可以让 AI 用 `desktop_sequence` 一次提交连续动作，例如「唤起微信 → 点击文件传输助手 → 输入文字 → 回车」：
@@ -56,6 +62,24 @@
 
 关键提交步骤可加 `expect_change: true`：如果点击没生效会立即停下，避免在错误页面继续输入。
 
+### 拖拽、移动与画布绘制
+
+需要拖动滑块、框选文字，或者在画板里画曲线时，可以让 AI 使用带轨迹的动作：
+
+```json
+{
+  "steps": [
+    { "type": "move", "x": 200, "y": 300, "duration_ms": 200 },
+    { "type": "drag", "x": 200, "y": 300, "end_x": 600, "end_y": 300, "duration_ms": 400 },
+    { "type": "stroke", "points": [{"x": 200, "y": 500}, {"x": 400, "y": 560}, {"x": 600, "y": 500}], "curve": "smooth", "duration_ms": 800 }
+  ]
+}
+```
+
+- `move` 让光标平滑滑到目标位置；
+- `drag` 支持途经点 `points`、`curve: "smooth"` 与 `button`（`left` / `middle` / `right`）；
+- `stroke` 会按住鼠标沿 `points` 轨迹移动并在终点松开，适合自由绘制。
+
 ## 遇到这些提示是什么意思
 
 AI 可能会把工具返回的英文状态转述给你，常见的有：
@@ -65,6 +89,7 @@ AI 可能会把工具返回的英文状态转述给你，常见的有：
 | `needs_confirmation` | 动作落在危险区域或点到了危险按钮 | 确认没问题后让 AI 重试并确认 |
 | `user_takeover` | 你动了鼠标，工具主动让权 | 操作完让 AI 继续即可 |
 | `stale_target` | 界面在你点击前变了，工具拒绝误点 | 让 AI 重新看一眼屏幕再点 |
+| `focus_mismatch` | 当前焦点窗口与要求的 `window_id` 不一致，工具拒绝输入 | 让 AI 重新激活目标窗口后再试 |
 | `unchanged` | 点了但界面没变化，可能点空了 | AI 会根据 `nearby_targets` 纠偏，一般无需干预 |
 | `halted` | 触发了急停熔断 | 重启或重连 MCP 服务 |
 

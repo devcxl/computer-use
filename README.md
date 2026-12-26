@@ -51,7 +51,7 @@ computer-use ocr-init
 
 ## 技术特性
 
-- **开箱即用的 MCP Server**：通过标准 MCP（stdio）暴露 4 个高内聚工具，兼容 Claude Code、Cursor、OpenCode 等客户端。
+- **开箱即用的 MCP Server**：通过标准 MCP（stdio）暴露 5 个高内聚工具，兼容 Claude Code、Cursor、OpenCode 等客户端。
 - **内置语义定位**：本地 OCR、AT-SPI2 无障碍树与图标检测，支持 `click_text` / `click_near` / `wait_for_text` / Set-of-Mark `mark_id`，大幅减少模型看图回合。
 - **安全护栏**：黑名单热键、危险区域确认、全局急停热键（默认 `Super+F12`）、左上角 Fail-safe、物理鼠标接管（`user_takeover`）与永久熔断。
 - **双阶段生效校验**：动作后按帧差确认界面是否变化，点空时返回 `nearby_targets` 辅助纠偏。
@@ -126,8 +126,9 @@ export CU_COORD_SCALE="grid_1000"
 | 工具 | 用途 |
 |---|---|
 | `desktop_windows` | 通过 X11/EWMH 枚举窗口（含最小化），支持按应用名/标题查询 |
+| `desktop_apps` | 列出可启动的桌面应用（XDG `.desktop`），包含运行状态与窗口 ID |
 | `desktop_state` | 获取当前屏幕状态；支持局部 `zoom_*` / `crop_*`，按需返回 `ocr` / `marks` / `ui_elements` / `clipboard` |
-| `desktop_action` | 执行单步动作：`click`、`type`、`key`、`scroll`、`activate`、`click_text`、`click_near`、`wait_for_text` 等 |
+| `desktop_action` | 执行单步动作：`click`、`type`、`key`、`scroll`、`move`、`drag`、`stroke`、`activate`、`launch`、`click_text`、`click_near`、`wait_for_text` 等 |
 | `desktop_sequence` | 一次提交 1~20 个连续动作，推荐用于「唤出应用 → 输入 → 提交」等确定性流程 |
 
 ### 常用语义动作示例
@@ -146,6 +147,7 @@ export CU_COORD_SCALE="grid_1000"
 ```
 
 - 无文字开关/图标可贴近标签定位：`{"type":"click_near","anchor":"无限配额","direction":"right","kind":"control"}`
+- 指针轨迹与画布绘制：`move` 平滑移动光标；`drag` 支持 `points` 途经点、`curve: "smooth"` 与 `duration_ms`；`stroke` 按 `points` 路径按下左键→移动→释放，例如 `{"type":"stroke","points":[{"x":200,"y":200},{"x":400,"y":260},{"x":600,"y":200}],"curve":"smooth","duration_ms":800}`。
 - 关键提交步骤可加 `expect_change: true`，若点击未命中会自动中止，避免误操作。
 - 点击返回 `unchanged` 且带 `nearby_targets` 时，下一轮直接用对应 `mark_id` 点击。
 

@@ -51,6 +51,10 @@ func (s *Server) handleSequence(ctx context.Context, _ *mcp.CallToolRequest, in 
 		}
 		defaultStepDelay = time.Duration(*in.StepDelayMs) * time.Millisecond
 	}
+	shotOpts, err := s.resolveScreenshotOptions(in.ScreenshotOptions)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	mon := s.deps.Env.PrimaryMonitor()
 	encW, encH := x11.ScaledSize(mon.Width, mon.Height, s.cfg.MaxImageDim)
@@ -459,13 +463,17 @@ finalize:
 	}
 
 	var imgContent *mcp.ImageContent
-	if includeImg && postFrame != nil {
-		meta, ic, err := s.prepareScreenshot(postFrame, mon, useGrid, nil, nil, nil, nil, "sequence")
+	if postFrame != nil && (includeImg || shotOpts.includeOCR) {
+		shot, err := s.buildPostShot(actCtx, postFrame, postWin, mon, encW, encH, useGrid, includeImg, shotOpts, "sequence")
 		if err != nil {
 			return nil, nil, err
 		}
-		payload.Screenshot = meta
-		imgContent = ic
+		payload.Screenshot = shot.meta
+		payload.PostOCR = shot.ocr
+		payload.PostOCRScope = shot.ocrScope
+		payload.PostOCRTotal = shot.ocrTotal
+		payload.PostOCRTruncated = shot.ocrTruncated
+		imgContent = shot.img
 	}
 
 	s.writeAudit("desktop_sequence", in, payload, start)
@@ -483,11 +491,11 @@ func estimateSequenceBudget(normalized []action.Action, steps []SequenceStep, de
 	for i, act := range normalized {
 		budget += perStepOverhead
 		switch act.Type {
-		case action.ActWait:
+		case action.ActWait, action.ActMove, action.ActDrag, action.ActStroke:
 			if act.DurationMs != nil {
 				budget += time.Duration(*act.DurationMs) * time.Millisecond
 			}
-		case action.ActWaitForText, action.ActWaitForChange:
+		case action.ActWaitForText, action.ActWaitForChange, action.ActLaunch:
 			if act.TimeoutMs != nil {
 				budget += time.Duration(*act.TimeoutMs) * time.Millisecond
 			}

@@ -126,3 +126,123 @@ func TestClickTextAndWaitForTextValidation(t *testing.T) {
 		t.Fatalf("expected error for excessive timeout_ms")
 	}
 }
+
+func TestMoveDragStrokeValidationAndScaling(t *testing.T) {
+	// Move defaults to a smooth 200ms trajectory.
+	move, err := ParseJSON(`{"type":"move","x":500,"y":250}`, ScaleGrid1000, 0, 0)
+	if err != nil {
+		t.Fatalf("ParseJSON move failed: %v", err)
+	}
+	if move.Type != ActMove || *move.DurationMs != DefaultMoveMs || math.Abs(*move.X-0.5) > 1e-6 {
+		t.Fatalf("unexpected move action: %+v", move)
+	}
+	hover, err := ParseJSON(`{"type":"hover","x":100,"y":100,"duration_ms":50}`, ScaleGrid1000, 0, 0)
+	if err != nil || hover.Type != ActMove || *hover.DurationMs != 50 {
+		t.Fatalf("hover alias failed: %+v err=%v", hover, err)
+	}
+
+	// Drag accepts waypoints, duration, button, and curve; points scale with coord_scale.
+	drag, err := ParseJSON(`{"type":"drag","x":100,"y":100,"end_x":500,"end_y":500,"points":[{"x":200,"y":300}],"duration_ms":600,"button":"right","curve":"smooth"}`, ScaleGrid1000, 0, 0)
+	if err != nil {
+		t.Fatalf("ParseJSON drag with points failed: %v", err)
+	}
+	if len(drag.Points) != 1 || math.Abs(drag.Points[0].X-0.2) > 1e-6 || math.Abs(drag.Points[0].Y-0.3) > 1e-6 {
+		t.Fatalf("unexpected normalized drag waypoint: %+v", drag.Points)
+	}
+	if drag.Button != "right" || drag.Curve != "smooth" || *drag.DurationMs != 600 {
+		t.Fatalf("unexpected drag options: %+v", drag)
+	}
+
+	// Stroke scales every path point from pixels and defaults duration/button/curve.
+	stroke, err := ParseJSON(`{"type":"stroke","points":[{"x":128,"y":72},{"x":640,"y":360},{"x":1280,"y":720}]}`, ScalePixel, 1280, 720)
+	if err != nil {
+		t.Fatalf("ParseJSON stroke failed: %v", err)
+	}
+	if stroke.Type != ActStroke || len(stroke.Points) != 3 || *stroke.DurationMs != DefaultStrokeMs {
+		t.Fatalf("unexpected stroke action: %+v", stroke)
+	}
+	if math.Abs(stroke.Points[2].X-1.0) > 1e-6 || math.Abs(stroke.Points[2].Y-1.0) > 1e-6 {
+		t.Fatalf("stroke points not scaled: %+v", stroke.Points)
+	}
+
+	// draw alias + x/y/end fallback.
+	draw, err := ParseJSON(`{"type":"draw","x":100,"y":100,"end_x":900,"end_y":900}`, ScaleGrid1000, 0, 0)
+	if err != nil || draw.Type != ActStroke || len(draw.Points) != 2 {
+		t.Fatalf("draw alias failed: %+v err=%v", draw, err)
+	}
+
+	// Signature must distinguish different stroke paths.
+	other, err := ParseJSON(`{"type":"stroke","points":[{"x":128,"y":72},{"x":640,"y":360},{"x":1000,"y":720}]}`, ScalePixel, 1280, 720)
+	if err != nil {
+		t.Fatalf("ParseJSON second stroke failed: %v", err)
+	}
+	if stroke.Signature() == other.Signature() {
+		t.Fatalf("different stroke paths produced identical signature %q", stroke.Signature())
+	}
+
+	// Invalid inputs.
+	badCases := []string{
+		`{"type":"stroke"}`,
+		`{"type":"stroke","points":[{"x":0.5,"y":0.5}]}`,
+		`{"type":"stroke","points":[{"x":0.5,"y":0.5},{"x":1.2,"y":0.5}]}`,
+		`{"type":"stroke","points":[{"x":0.5,"y":0.5},{"x":0.5,"y":0.5}],"curve":"bezier"}`,
+		`{"type":"stroke","points":[{"x":0.5,"y":0.5},{"x":0.5,"y":0.5}],"button":"double"}`,
+		`{"type":"stroke","points":[{"x":0.5,"y":0.5},{"x":0.5,"y":0.5}],"duration_ms":99999}`,
+		`{"type":"drag","x":0.1,"y":0.1,"end_x":0.9,"end_y":0.9,"curve":"invalid"}`,
+		`{"type":"drag","x":0.1,"y":0.1,"end_x":0.9,"end_y":0.9,"button":"double"}`,
+		`{"type":"drag","x":0.1,"y":0.1,"end_x":0.9,"end_y":0.9,"duration_ms":0}`,
+		`{"type":"move","x":0.5,"y":0.5,"duration_ms":0}`,
+		`{"type":"move","x":0.5,"y":0.5,"duration_ms":99999}`,
+	}
+	for _, raw := range badCases {
+		if _, err := ParseJSON(raw, ScaleNormalized1, 1000, 1000); err == nil {
+			t.Errorf("expected error for %s, got nil", raw)
+		}
+	}
+
+	// Launch defaults timeout and accepts args; invalid launch inputs fail.
+	launch, err := ParseJSON(`{"type":"launch","app":" baidunetdisk ","args":["--foo"]}`, ScaleGrid1000, 0, 0)
+	if err != nil {
+		t.Fatalf("ParseJSON launch failed: %v", err)
+	}
+	if launch.Type != ActLaunch || *launch.App != "baidunetdisk" || *launch.TimeoutMs != DefaultLaunchTimeoutMs || len(launch.Args) != 1 {
+		t.Fatalf("unexpected launch action: %+v", launch)
+	}
+	for _, raw := range []string{
+		`{"type":"launch"}`,
+		`{"type":"launch","app":"x","timeout_ms":0}`,
+		`{"type":"launch","app":"x","timeout_ms":99999}`,
+	} {
+		if _, err := ParseJSON(raw, ScaleNormalized1, 1000, 1000); err == nil {
+			t.Errorf("expected error for %s", raw)
+		}
+	}
+
+	// type input_mode: paste default, keys validates ASCII.
+	paste, err := ParseJSON(`{"type":"type","text":"你好"}`, ScaleNormalized1, 0, 0)
+	if err != nil || paste.InputMode != "paste" {
+		t.Fatalf("unexpected paste type: %+v err=%v", paste, err)
+	}
+	keys, err := ParseJSON(`{"type":"type","text":"baidu 1","input_mode":"keys"}`, ScaleNormalized1, 0, 0)
+	if err != nil || keys.InputMode != "keys" {
+		t.Fatalf("unexpected keys type: %+v err=%v", keys, err)
+	}
+	if _, err := ParseJSON(`{"type":"type","text":"中文","input_mode":"keys"}`, ScaleNormalized1, 0, 0); err == nil {
+		t.Fatalf("expected keys input_mode to reject non-ASCII text")
+	}
+	if _, err := ParseJSON(`{"type":"type","text":"ok","input_mode":"invalid"}`, ScaleNormalized1, 0, 0); err == nil {
+		t.Fatalf("expected invalid input_mode error")
+	}
+
+	many := `{"type":"stroke","points":[`
+	for i := 0; i <= MaxPathPoints; i++ {
+		if i > 0 {
+			many += ","
+		}
+		many += `{"x":0.5,"y":0.5}`
+	}
+	many += `]}`
+	if _, err := ParseJSON(many, ScaleNormalized1, 1000, 1000); err == nil {
+		t.Fatalf("expected error for too many path points")
+	}
+}

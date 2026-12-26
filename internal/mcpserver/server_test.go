@@ -64,17 +64,45 @@ func (d *fakeDesktop) ActivateWindow(id uint32) error {
 }
 
 type fakeInput struct {
-	mu       sync.Mutex
-	clicks   [][2]int
-	keys     []string
-	typed    []string
-	onAction func()
+	mu            sync.Mutex
+	clicks        [][2]int
+	keys          []string
+	typed         []string
+	moves         [][2]int
+	moveDurations []time.Duration
+	paths         [][]input.Point
+	pathButtons   []input.MouseButton
+	pathDurations []time.Duration
+	onAction      func()
 }
 
-func (f *fakeInput) Move(ctx context.Context, x, y int) error                             { return nil }
+func (f *fakeInput) Move(ctx context.Context, x, y int) error { return nil }
+func (f *fakeInput) MoveTo(ctx context.Context, x, y int, d time.Duration) error {
+	f.mu.Lock()
+	f.moves = append(f.moves, [2]int{x, y})
+	f.moveDurations = append(f.moveDurations, d)
+	cb := f.onAction
+	f.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	return nil
+}
 func (f *fakeInput) MouseDown(ctx context.Context, x, y int, btn input.MouseButton) error { return nil }
 func (f *fakeInput) MouseUp(ctx context.Context, x, y int, btn input.MouseButton) error   { return nil }
 func (f *fakeInput) Drag(ctx context.Context, x1, y1, x2, y2 int, btn input.MouseButton, d time.Duration) error {
+	return f.DragPath(ctx, []input.Point{{X: x1, Y: y1}, {X: x2, Y: y2}}, btn, d)
+}
+func (f *fakeInput) DragPath(ctx context.Context, points []input.Point, btn input.MouseButton, d time.Duration) error {
+	f.mu.Lock()
+	f.paths = append(f.paths, append([]input.Point(nil), points...))
+	f.pathButtons = append(f.pathButtons, btn)
+	f.pathDurations = append(f.pathDurations, d)
+	cb := f.onAction
+	f.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 	return nil
 }
 func (f *fakeInput) Scroll(ctx context.Context, x, y, dy, dx int) error { return nil }
@@ -209,13 +237,13 @@ func TestMCPServerCoreFlowSafetyLoopAndHalt(t *testing.T) {
 
 	ctx := context.Background()
 
-	// 1. Exactly 4 tools exposed: desktop_state, desktop_windows, desktop_action, desktop_sequence (no reset-halt tool).
+	// 1. Exactly 5 tools exposed: desktop_state, desktop_windows, desktop_apps, desktop_action, desktop_sequence (no reset-halt tool).
 	toolsRes, err := cs.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(toolsRes.Tools) != 4 {
-		t.Fatalf("expected exactly 4 tools, got %d", len(toolsRes.Tools))
+	if len(toolsRes.Tools) != 5 {
+		t.Fatalf("expected exactly 5 tools, got %d", len(toolsRes.Tools))
 	}
 
 	// 2. desktop_state with grid=true and crop returns TextContent + zoomed JPEG ImageContent,

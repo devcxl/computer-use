@@ -28,12 +28,16 @@ type fakeBackend struct {
 }
 
 func (f *fakeBackend) Move(ctx context.Context, x, y int) error                       { return nil }
+func (f *fakeBackend) MoveTo(ctx context.Context, x, y int, d time.Duration) error    { return nil }
 func (f *fakeBackend) MouseDown(ctx context.Context, x, y int, btn MouseButton) error { return nil }
 func (f *fakeBackend) MouseUp(ctx context.Context, x, y int, btn MouseButton) error   { return nil }
 func (f *fakeBackend) Click(ctx context.Context, x, y int, btn MouseButton, count int) error {
 	return nil
 }
 func (f *fakeBackend) Drag(ctx context.Context, x1, y1, x2, y2 int, btn MouseButton, d time.Duration) error {
+	return nil
+}
+func (f *fakeBackend) DragPath(ctx context.Context, points []Point, btn MouseButton, d time.Duration) error {
 	return nil
 }
 func (f *fakeBackend) Scroll(ctx context.Context, x, y, dy, dx int) error { return nil }

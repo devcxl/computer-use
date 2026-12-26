@@ -47,10 +47,14 @@ computer-use/
 │   │   └── hotkey.go               # QueryKeymap + QueryPointer 30ms 双保险急停监控
 │   ├── input/
 │   │   ├── backend.go              # InputBackend / Clipboard / TextInjector 接口解耦
+│   │   ├── path.go                 # 指针轨迹重采样与 Catmull-Rom 平滑
+│   │   ├── keytext.go              # ASCII 逐键输入（type input_mode=keys）
 │   │   ├── keys.go                 # Canonical 键名规范、别名归一化与 keysym 映射
 │   │   └── text.go                 # xsel 剪贴板注入（可选保护）+ 终端 Ctrl+Shift+V 特判
+│   ├── apps/
+│   │   └── apps.go                 # XDG .desktop 扫描解析、Exec 解析与应用启动
 │   ├── action/
-│   │   └── action.go               # Action 模型（含 click_text / click_near / wait_for_text / wait_for_change）、坐标换算与签名
+│   │   └── action.go               # Action 模型（含 click_text / click_near / move / drag / stroke / launch / wait_for_text / wait_for_change）、坐标换算与签名
 │   ├── ort/
 │   │   ├── ort_cgo.go              # 极薄 CGo 桥接系统 libonnxruntime.so（共享唯一 OrtEnv、CUDA 静默回退 CPU）
 │   │   └── ort_nocgo.go            # CGO_ENABLED=0 编译安全降级 stub
@@ -77,10 +81,13 @@ computer-use/
 │   ├── ctxutil/
 │   │   └── sleep.go                # 可取消 Sleep，供 agent/input/x11 共用
 │   ├── mcpserver/
-│   │   ├── server.go               # Server 组装、工具注册、窗口/截图/审计辅助
+│   │   ├── server.go               # Server 组装、5 工具注册、窗口/截图/审计辅助
 │   │   ├── types.go                # MCP 输入输出结构（ActionParams 内嵌共享字段）
 │   │   ├── status.go               # 状态/结果常量、loopGuard、targetStore
-│   │   ├── step.go                 # 单步执行器 runStep（安全门/定位/执行/等待/熔断），供 action 与 sequence 共用
+│   │   ├── step.go                 # 单步执行器 runStep（安全门/定位/焦点守卫/执行/等待/熔断），供 action 与 sequence 共用
+│   │   ├── apps.go                 # desktop_apps：应用列表与运行窗口匹配
+│   │   ├── launch.go               # launch 动作：解析 .desktop、复用已有窗口、等待新窗口
+│   │   ├── screenshot.go           # 窗口级/显式裁剪截图、动作后 OCR 与 OCR 条目限流
 │   │   ├── state.go                # desktop_state 处理
 │   │   ├── action.go               # desktop_action 处理（调用 runStep）
 │   │   ├── sequence.go             # desktop_sequence 处理（循环调用 runStep）
@@ -115,12 +122,16 @@ computer-use/
 
 ### 底层输入与文本注入解耦
 
-- `InputBackend` 仅负责原子鼠键事件（使用 unchecked `FakeInput` 批发送 + 每批末事件 checked 检测 + `Sync()`，单次点击延迟大幅降低），不包含剪贴板或文本逻辑。
+- `InputBackend` 仅负责原子鼠键事件（使用 unchecked `FakeInput` 批发送 + 每批末事件 checked 检测 + `Sync()`，单次点击延迟大幅降低），不包含剪贴板或文本逻辑；`MoveTo` 与 `DragPath` 通过 `input.ResamplePath` 沿折线/平滑曲线按时间采样，按 `duration_ms` 匀速发送 `MotionNotify`，拖拽/绘制期间 `defer` 保证释放按键。
+- `Click` / `MouseDown` / `MouseUp` / `DragPath` / `Scroll` 在触发前统一通过 `moveToForPointerActionLocked` 从当前光标位置平滑移动到目标：`input.NaturalPath` 生成带轻微弧度与确定性抖动的曲线，`input.AdaptiveMoveDuration` 按距离自适应 `90–420ms`，落点后短暂停留 `18ms` 再发事件，对 Agent 完全透明。
+- `type` 默认通过剪贴板粘贴支持中文；`input_mode=keys` 调用 `input.TypeTextKeys` 把 ASCII 字符映射为逐键组合发送，适配忽略粘贴的搜索型输入框。`type`/`key` 可带 `window_id`，`runStep` 在执行前校验活动窗口，不匹配返回 `focus_mismatch`。
+- `internal/apps` 扫描 XDG `.desktop` 入口并解析 `Exec`；`desktop_apps` 只读列出应用及运行状态（默认 limit 50、运行中优先），`launch` 动作按 id/名称/wm_class 解析后优先激活已有窗口，否则启动并轮询等待窗口出现。
+- `desktop_state` 支持 `scope=window` / `window_only=true` 自动裁剪活动窗口；`desktop_action` / `desktop_sequence` 支持 `screenshot_scope=window` 或显式 `crop_*`，并可对同一区域 `include_ocr=true` 返回 `post_ocr`；OCR 条目默认限流 40 条（`ocr_max_items` 可调）。
 - `TextInjector` 组合 `xsel -b` 与 `InputBackend.Key`：按活动窗口 `WM_CLASS` 自动对终端发送 `ctrl+shift+v`，其余 GUI 发送 `ctrl+v`；MCP 模式默认关闭剪贴板备份恢复（`-preserve-clipboard=false`），省去 2 次 `xsel` fork 及 `120ms` settle 等待（约 150–200ms）。
 
 ### 自适应双阶段帧差校验（`Waiter`）
 
-- **阶段 A（画面稳定等待）**：普通动作首等 `60ms`（`double_click`/`enter`/`drag` 为 `180ms`），每 `40ms` 对比相邻帧 `DiffRatio`（屏蔽光标周围 32×32 区域，按 `max(1, w/640)` 自动降采样）。`type`/普通 `key`/`scroll` 只需 1 次稳定采样且上限 `600ms`；其余动作连续 2 次变化 `< 0.1%` 判定稳定，上限 `1200ms`（超限标记 `still_changing`）。
+- **阶段 A（画面稳定等待）**：普通动作首等 `60ms`（`double_click`/`enter`/`drag`/`stroke` 为 `180ms`），每 `40ms` 对比相邻帧 `DiffRatio`（屏蔽光标周围 32×32 区域，按 `max(1, w/640)` 自动降采样）。`type`/普通 `key`/`scroll`/`move` 只需 1 次稳定采样且上限 `600ms`；其余动作连续 2 次变化 `< 0.1%` 判定稳定，上限 `1200ms`（超限标记 `still_changing`）。
 - **阶段 B（动作生效判定）**：稳定后对比 `postFrame` 与 `preFrame` 及窗口切换输出 `changed` / `unchanged`；若 `unchanged` 且为点击动作，自动触发 `nearby_targets` 局部扫描帮助模型一击纠偏。
 
 ### Canonical 键名规范

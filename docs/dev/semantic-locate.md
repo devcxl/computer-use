@@ -8,7 +8,7 @@
 
 将感知与定位下沉到本地 Go 进程内的 3 条核心原则：
 
-1. **绝不新增“先查坐标再点击”的独立工具**：保持极简 **4 个 MCP Tool**（`desktop_windows` / `desktop_state` / `desktop_action` / `desktop_sequence`），将 `click_text`、`click_near`、`wait_for_text`、`wait_for_change` 与 `mark_id` 直接内置进动作与序列。
+1. **绝不新增“先查坐标再点击”的独立工具**：保持极简 **5 个 MCP Tool**（`desktop_windows` / `desktop_apps` / `desktop_state` / `desktop_action` / `desktop_sequence`），将 `click_text`、`click_near`、`wait_for_text`、`wait_for_change` 与 `mark_id` 直接内置进动作与序列；`desktop_apps` 仅负责应用发现，启动动作同样内置为 `launch`。
 2. **三源互补，覆盖文字控件 + 无文字图标/开关**：
    - **PP-OCRv4 ONNX（~15 MB）**：窗口裁剪或 `zoom` 原生分辨率中英文识别，CPU ~60–190 ms（缓存命中 `<1 ms`）；
    - **OmniParser `icon_detect.onnx`（11.6 MB）**：专用 UI 图标/按钮/开关 YOLOv8 检测器，实测 CPU 单帧仅 **`30 ms`**（未下载时自动降级至纯 Go 视觉控件检测）；

@@ -52,12 +52,17 @@
 ### 3.2 危险区域确认
 
 - 默认将主屏顶部 `y ∈ [0.0, 0.032]`（Xfce 顶部系统面板与窗口关闭按钮带）设为危险区域。
-- `click` / `double_click` / `right_click` / `drag` 落入危险区域时：
+- `click` / `double_click` / `right_click` / `drag` / `stroke` 落入危险区域（含拖拽/绘制路径上的任一途经点）时：
   - **`run` / `smoke`**：在运行终端内阻塞提示 `[y/N]`（`30s` 超时自动拒绝），**不弹 GUI 弹窗抢焦点**；
   - **`mcp`**：返回 `status: "needs_confirmation"`，引导 Agent 征得人类明确确认后再携带 `confirm_danger_zone: true` 重试；
   - **严格无人值守模式**：启动时传入 `-auto-deny-high` 彻底拦截，即使传 `confirm_danger_zone: true` 也不放行。
 
-### 3.3 破坏性语义按钮关键词确认（0 ms 规则护栏）
+### 3.3 键盘焦点守卫
+
+- `type` / `key` 动作可带 `window_id`；执行前若当前活动窗口不是该窗口，直接返回 `focus_mismatch` 并放弃输入，避免把文字打进错误的聊天窗口或编辑器。
+- `launch` 只解析并启动本机 XDG `.desktop` 桌面入口，不接受任意 shell 命令。
+
+### 3.4 破坏性语义按钮关键词确认（0 ms 规则护栏）
 
 当 `click_text` 命中的 OCR/AT-SPI 文本、`click_near` 选中的控件标签，或 `mark_id` 缓存的目标标签包含以下高危破坏性关键词时，同样触发 `needs_confirmation`（或 `-auto-deny-high` 直接 `blocked`）。标签与关键词统一做全角转半角、空白折叠与小写归一化，避免 `ｄｅｌｅｔｅ　ａｃｃｏｕｎｔ` 或多余空格绕过：
 

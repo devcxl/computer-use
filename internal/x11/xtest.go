@@ -3,7 +3,6 @@ package x11
 import (
 	"context"
 	"fmt"
-	"math"
 	"sync"
 	"time"
 
@@ -138,6 +137,14 @@ func (b *XTestBackend) sync() {
 	b.conn.X.Sync()
 }
 
+func (b *XTestBackend) motionSteps(duration time.Duration) int {
+	steps := int(duration / (16 * time.Millisecond))
+	if steps < 4 {
+		steps = 4
+	}
+	return steps
+}
+
 func (b *XTestBackend) Move(ctx context.Context, x, y int) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -151,6 +158,100 @@ func (b *XTestBackend) Move(ctx context.Context, x, y int) error {
 	return nil
 }
 
+func (b *XTestBackend) clampPoint(p input.Point) input.Point {
+	if b.conn != nil && b.conn.Screen != nil {
+		maxW := int(b.conn.Screen.WidthInPixels) - 1
+		maxH := int(b.conn.Screen.HeightInPixels) - 1
+		if p.X < 0 {
+			p.X = 0
+		} else if p.X > maxW {
+			p.X = maxW
+		}
+		if p.Y < 0 {
+			p.Y = 0
+		} else if p.Y > maxH {
+			p.Y = maxH
+		}
+	}
+	return p
+}
+
+// movePointerLocked smoothly glides the pointer from its current location to
+// (x, y) along a slightly curved path. Caller must hold b.mu.
+func (b *XTestBackend) movePointerLocked(ctx context.Context, x, y int, duration time.Duration) error {
+	if duration <= 0 {
+		return nil
+	}
+	cx, cy, err := b.conn.CursorPos()
+	if err != nil {
+		return fmt.Errorf("query pointer for move: %w", err)
+	}
+	from := input.Point{X: cx, Y: cy}
+	to := b.clampPoint(input.Point{X: x, Y: y})
+	path := input.NaturalPath(from, to)
+	for i := range path {
+		path[i] = b.clampPoint(path[i])
+	}
+	samples := input.ResamplePath(path, b.motionSteps(duration))
+	steps := len(samples) - 1
+	if steps <= 0 {
+		return nil
+	}
+	stepDelay := duration / time.Duration(steps)
+	for i := 1; i < len(samples); i++ {
+		if err := ctxutil.Sleep(ctx, stepDelay); err != nil {
+			return err
+		}
+		if i == len(samples)-1 {
+			if err := b.fakeMotionChecked(samples[i].X, samples[i].Y); err != nil {
+				return fmt.Errorf("xtest move: %w", err)
+			}
+		} else {
+			b.fakeMotion(samples[i].X, samples[i].Y)
+		}
+	}
+	b.sync()
+	return nil
+}
+
+func (b *XTestBackend) MoveTo(ctx context.Context, x, y int, duration time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if duration <= 0 {
+		if err := b.fakeMotionChecked(x, y); err != nil {
+			return fmt.Errorf("xtest move: %w", err)
+		}
+		b.sync()
+		return nil
+	}
+	return b.movePointerLocked(ctx, x, y, duration)
+}
+
+// moveToForPointerActionLocked glides the pointer to the target and pauses
+// briefly so hover state settles before the button event fires. Caller must
+// hold b.mu.
+func (b *XTestBackend) moveToForPointerActionLocked(ctx context.Context, x, y int) error {
+	cx, cy, err := b.conn.CursorPos()
+	if err != nil {
+		return fmt.Errorf("query pointer: %w", err)
+	}
+	dur := input.AdaptiveMoveDuration(input.Point{X: cx, Y: cy}, input.Point{X: x, Y: y})
+	if dur > 0 {
+		if err := b.movePointerLocked(ctx, x, y, dur); err != nil {
+			return err
+		}
+	} else {
+		if err := b.fakeMotionChecked(x, y); err != nil {
+			return fmt.Errorf("xtest move: %w", err)
+		}
+		b.sync()
+	}
+	return ctxutil.Sleep(ctx, 18*time.Millisecond)
+}
+
 func (b *XTestBackend) MouseDown(ctx context.Context, x, y int, btn input.MouseButton) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -161,7 +262,9 @@ func (b *XTestBackend) MouseDown(ctx context.Context, x, y int, btn input.MouseB
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.fakeMotion(x, y)
+	if err := b.moveToForPointerActionLocked(ctx, x, y); err != nil {
+		return err
+	}
 	if err := b.fakeButtonChecked(true, detail); err != nil {
 		return fmt.Errorf("xtest button press: %w", err)
 	}
@@ -179,7 +282,9 @@ func (b *XTestBackend) MouseUp(ctx context.Context, x, y int, btn input.MouseBut
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.fakeMotion(x, y)
+	if err := b.moveToForPointerActionLocked(ctx, x, y); err != nil {
+		return err
+	}
 	if err := b.fakeButtonChecked(false, detail); err != nil {
 		return fmt.Errorf("xtest button release: %w", err)
 	}
@@ -199,10 +304,7 @@ func (b *XTestBackend) Click(ctx context.Context, x, y int, btn input.MouseButto
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if err := b.fakeMotionChecked(x, y); err != nil {
-		return fmt.Errorf("xtest move: %w", err)
-	}
-	if err := ctxutil.Sleep(ctx, 5*time.Millisecond); err != nil {
+	if err := b.moveToForPointerActionLocked(ctx, x, y); err != nil {
 		return err
 	}
 
@@ -230,7 +332,14 @@ func (b *XTestBackend) Click(ctx context.Context, x, y int, btn input.MouseButto
 	return nil
 }
 
-func (b *XTestBackend) Drag(ctx context.Context, x1, y1, x2, y2 int, btn input.MouseButton, duration time.Duration) (retErr error) {
+func (b *XTestBackend) Drag(ctx context.Context, x1, y1, x2, y2 int, btn input.MouseButton, duration time.Duration) error {
+	return b.DragPath(ctx, []input.Point{{X: x1, Y: y1}, {X: x2, Y: y2}}, btn, duration)
+}
+
+func (b *XTestBackend) DragPath(ctx context.Context, points []input.Point, btn input.MouseButton, duration time.Duration) (retErr error) {
+	if len(points) < 2 {
+		return fmt.Errorf("xtest drag path requires at least 2 points")
+	}
 	if duration <= 0 {
 		duration = 200 * time.Millisecond
 	}
@@ -245,8 +354,7 @@ func (b *XTestBackend) Drag(ctx context.Context, x1, y1, x2, y2 int, btn input.M
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	b.fakeMotion(x1, y1)
-	if err := ctxutil.Sleep(ctx, 8*time.Millisecond); err != nil {
+	if err := b.moveToForPointerActionLocked(ctx, points[0].X, points[0].Y); err != nil {
 		return err
 	}
 	b.fakeButton(true, detail)
@@ -258,25 +366,23 @@ func (b *XTestBackend) Drag(ctx context.Context, x1, y1, x2, y2 int, btn input.M
 		b.sync()
 	}()
 
-	steps := int(duration / (16 * time.Millisecond))
-	if steps < 4 {
-		steps = 4
+	samples := input.ResamplePath(points, b.motionSteps(duration))
+	steps := len(samples) - 1
+	if steps <= 0 {
+		return ctxutil.Sleep(ctx, 10*time.Millisecond)
 	}
 	stepDelay := duration / time.Duration(steps)
 
-	for i := 1; i <= steps; i++ {
+	for i := 1; i < len(samples); i++ {
 		if err := ctxutil.Sleep(ctx, stepDelay); err != nil {
 			return err
 		}
-		t := float64(i) / float64(steps)
-		cx := int(math.Round(float64(x1) + t*float64(x2-x1)))
-		cy := int(math.Round(float64(y1) + t*float64(y2-y1)))
 		if i == steps {
-			if err := b.fakeMotionChecked(cx, cy); err != nil {
+			if err := b.fakeMotionChecked(samples[i].X, samples[i].Y); err != nil {
 				return fmt.Errorf("xtest drag motion: %w", err)
 			}
 		} else {
-			b.fakeMotion(cx, cy)
+			b.fakeMotion(samples[i].X, samples[i].Y)
 		}
 	}
 
@@ -290,7 +396,9 @@ func (b *XTestBackend) Scroll(ctx context.Context, x, y, dy, dx int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	b.fakeMotion(x, y)
+	if err := b.moveToForPointerActionLocked(ctx, x, y); err != nil {
+		return err
+	}
 
 	emitSteps := func(count int, negBtn, posBtn byte) error {
 		if count == 0 {
@@ -302,8 +410,9 @@ func (b *XTestBackend) Scroll(ctx context.Context, x, y, dy, dx int) error {
 			btn = negBtn
 			n = -count
 		}
-		if n > 50 {
-			n = 50
+		n = input.ClampScrollSteps(n)
+		if n == 0 {
+			return nil
 		}
 		for i := 0; i < n; i++ {
 			if err := ctx.Err(); err != nil {
@@ -318,7 +427,7 @@ func (b *XTestBackend) Scroll(ctx context.Context, x, y, dy, dx int) error {
 				b.fakeButton(false, btn)
 			}
 			if i < n-1 {
-				if err := ctxutil.Sleep(ctx, 6*time.Millisecond); err != nil {
+				if err := ctxutil.Sleep(ctx, 10*time.Millisecond); err != nil {
 					return err
 				}
 			}

@@ -13,7 +13,7 @@ func TestEmbeddedActionParamsFlattenIntoSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ActionInput schema: %v", err)
 	}
-	for _, prop := range []string{"type", "x", "y", "text", "anchor", "mark_id", "confirm_danger_zone"} {
+	for _, prop := range []string{"type", "x", "y", "end_x", "end_y", "points", "curve", "duration_ms", "button", "text", "input_mode", "window_id", "args", "timeout_ms", "anchor", "mark_id", "confirm_danger_zone", "screenshot_scope", "crop_x", "crop_y", "crop_w", "crop_h", "include_ocr", "ocr_max_items"} {
 		if _, ok := actionSchema.Properties[prop]; !ok {
 			t.Errorf("ActionInput schema missing %q; embedded ActionParams were not flattened", prop)
 		}
@@ -31,5 +31,22 @@ func TestEmbeddedActionParamsFlattenIntoSchema(t *testing.T) {
 		if _, ok := steps.Items.Properties[prop]; !ok {
 			t.Errorf("SequenceStep schema missing %q; embedded ActionParams were not flattened", prop)
 		}
+	}
+
+	stateSchema, err := jsonschema.For[StateInput](nil)
+	if err != nil {
+		t.Fatalf("StateInput schema: %v", err)
+	}
+	for _, prop := range []string{"scope", "window_only", "ocr_max_items"} {
+		if _, ok := stateSchema.Properties[prop]; !ok {
+			t.Errorf("StateInput schema missing %q", prop)
+		}
+	}
+	appsSchema, err := jsonschema.For[AppsInput](nil)
+	if err != nil {
+		t.Fatalf("AppsInput schema: %v", err)
+	}
+	if _, ok := appsSchema.Properties["limit"]; !ok {
+		t.Error("AppsInput schema missing limit")
 	}
 }

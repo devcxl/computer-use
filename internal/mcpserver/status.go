@@ -15,6 +15,7 @@ const (
 	statusNotFound          = "not_found"
 	statusAmbiguous         = "ambiguous"
 	statusStaleTarget       = "stale_target"
+	statusFocusMismatch     = "focus_mismatch"
 	statusUnchanged         = "unchanged"
 	statusUserTakeover      = "user_takeover"
 	statusHalted            = "halted"

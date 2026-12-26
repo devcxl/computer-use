@@ -116,8 +116,8 @@ func (w *Waiter) WaitAfterAction(
 	start := time.Now()
 
 	isEnter := act.Type == action.ActKey && act.Key != nil && *act.Key == "enter"
-	isSlow := act.Type == action.ActDoubleClick || act.Type == action.ActDrag || isEnter
-	isFast := act.Type == action.ActType || act.Type == action.ActScroll || (act.Type == action.ActKey && !isEnter)
+	isSlow := act.Type == action.ActDoubleClick || act.Type == action.ActDrag || act.Type == action.ActStroke || act.Type == action.ActLaunch || isEnter
+	isFast := act.Type == action.ActMove || act.Type == action.ActType || act.Type == action.ActScroll || (act.Type == action.ActKey && !isEnter)
 
 	initial := w.Cfg.InitialWait
 	maxWait := w.Cfg.MaxWait

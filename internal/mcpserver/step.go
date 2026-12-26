@@ -244,6 +244,18 @@ func (s *Server) runStep(ctx context.Context, req stepRequest) (stepResult, erro
 		return res, nil
 	}
 
+	// Optional keyboard focus guard: refuse to send key/type input when the
+	// active window differs from the caller's required window_id.
+	if (execAct.Type == action.ActKey || execAct.Type == action.ActType) && execAct.WindowID != nil && *execAct.WindowID != 0 {
+		active, _ := s.deps.Env.ActiveWindow()
+		if active.ID != *execAct.WindowID {
+			res.Status = statusFocusMismatch
+			res.Reason = fmt.Sprintf("focus mismatch: active window is 0x%x (%q, %s), expected 0x%x", active.ID, active.Title, active.WMClass, *execAct.WindowID)
+			res.Hint = "Call desktop_windows and activate the intended window first, or update window_id; keyboard input was not sent."
+			return res, nil
+		}
+	}
+
 	stepExec := &agent.StepExecutor{
 		Env:     s.deps.Env,
 		Backend: s.deps.Backend,

@@ -96,7 +96,7 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 
 	// Create per-action cancellable context wired to emergency stop latch.
 	actTimeout := s.cfg.ActionTimeout
-	if (act.Type == action.ActWaitForText || act.Type == action.ActWaitForChange) && act.TimeoutMs != nil {
+	if (act.Type == action.ActWaitForText || act.Type == action.ActWaitForChange || act.Type == action.ActLaunch) && act.TimeoutMs != nil {
 		if need := time.Duration(*act.TimeoutMs)*time.Millisecond + 3*time.Second; need > actTimeout {
 			actTimeout = need
 		}
@@ -121,6 +121,10 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 	useGrid := s.cfg.GridOverlay
 	if in.Grid != nil {
 		useGrid = *in.Grid
+	}
+	shotOpts, err := s.resolveScreenshotOptions(in.ScreenshotOptions)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	initPt := image.Pt(cx, cy)
@@ -206,13 +210,17 @@ func (s *Server) handleAction(ctx context.Context, _ *mcp.CallToolRequest, in Ac
 	payload.ActiveWindowBounds = s.formatWindowBounds(postWin.Bounds, mon, encW, encH)
 
 	var imgContent *mcp.ImageContent
-	if includeImg && postFrame != nil {
-		meta, ic, err := s.prepareScreenshot(postFrame, mon, useGrid, nil, nil, nil, nil, "action")
+	if postFrame != nil && (includeImg || shotOpts.includeOCR) {
+		shot, err := s.buildPostShot(actCtx, postFrame, postWin, mon, encW, encH, useGrid, includeImg, shotOpts, "action")
 		if err != nil {
 			return nil, nil, err
 		}
-		payload.Screenshot = meta
-		imgContent = ic
+		payload.Screenshot = shot.meta
+		payload.PostOCR = shot.ocr
+		payload.PostOCRScope = shot.ocrScope
+		payload.PostOCRTotal = shot.ocrTotal
+		payload.PostOCRTruncated = shot.ocrTruncated
+		imgContent = shot.img
 	}
 
 	s.writeAudit("desktop_action", in, payload, start)

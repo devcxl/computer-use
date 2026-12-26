@@ -45,6 +45,16 @@ func TestSafetyGate(t *testing.T) {
 		t.Fatalf("expected center click allow, got %+v", dec)
 	}
 
+	// Stroke touching the top panel requires confirmation even if only a waypoint is inside.
+	stroke := action.Action{
+		Type:   action.ActStroke,
+		Points: []action.Point{{X: 0.5, Y: 0.5}, {X: 0.5, Y: 0.01}, {X: 0.8, Y: 0.5}},
+	}
+	dec = gate.Evaluate(stroke)
+	if dec.Verdict != VerdictConfirm || !strings.Contains(dec.Reason, "stroke intersects danger zone") {
+		t.Fatalf("expected stroke danger-zone confirm, got %+v", dec)
+	}
+
 	// Fail-safe corner check.
 	mon := x11.Monitor{X: 1920, Y: 0, Width: 1920, Height: 1080}
 	if err := gate.CheckFailSafe(1922, 3, mon); !errors.Is(err, ErrEmergencyStop) {

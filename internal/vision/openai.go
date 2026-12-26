@@ -331,13 +331,16 @@ Output ONLY a single JSON object (no markdown prose) describing the NEXT atomic 
 
 Action JSON schema:
 {
-  "type": "click" | "double_click" | "right_click" | "drag" | "scroll" | "key" | "type" | "wait" | "done" | "fail",
-  "x": number, "y": number,             // required for click/double_click/right_click/drag/scroll; %s
+  "type": "click" | "double_click" | "right_click" | "move" | "drag" | "stroke" | "scroll" | "key" | "type" | "wait" | "done" | "fail",
+  "x": number, "y": number,             // required for click/double_click/right_click/move/drag/scroll; %s
   "end_x": number, "end_y": number,     // required for drag only
+  "points": [{"x": number, "y": number}, ...], // full path for stroke (press at first, release at last, >=2 points); optional intermediate waypoints for drag
+  "curve": "linear" | "smooth",         // optional for drag/stroke (default linear; smooth = Catmull-Rom curve)
+  "button": "left" | "middle" | "right", // optional for drag/stroke (default left)
   "dx": int, "dy": int,                 // required for scroll (dy>0 scrolls down, dy<0 scrolls up; dx>0 right, dx<0 left)
   "text": string,                       // required for type
   "key": string,                        // required for key; lowercase canonical combo e.g. "ctrl+c", "ctrl+shift+v", "enter", "esc", "tab", "page_down"
-  "duration_ms": int,                   // optional for wait (default 1000, max 10000)
+  "duration_ms": int,                   // optional for wait (default 1000), move (200), drag (250), stroke (400); max 10000
   "thought": string,                    // concise note of current progress and plan
   "reason": string                      // short justification for audit log
 }

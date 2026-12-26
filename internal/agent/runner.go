@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"computer-use/internal/action"
@@ -431,10 +432,31 @@ func ExecuteAction(
 		px, py := action.NormToScreen(*act.X, *act.Y, mon.X, mon.Y, mon.Width, mon.Height)
 		return backend.Click(ctx, px, py, input.ButtonRight, 1)
 
+	case action.ActMove:
+		px, py := action.NormToScreen(*act.X, *act.Y, mon.X, mon.Y, mon.Width, mon.Height)
+		return backend.MoveTo(ctx, px, py, motionDuration(act.DurationMs, action.DefaultMoveMs))
+
 	case action.ActDrag:
+		path := make([]input.Point, 0, len(act.Points)+2)
 		x1, y1 := action.NormToScreen(*act.X, *act.Y, mon.X, mon.Y, mon.Width, mon.Height)
+		path = append(path, input.Point{X: x1, Y: y1})
+		for _, p := range act.Points {
+			px, py := action.NormToScreen(p.X, p.Y, mon.X, mon.Y, mon.Width, mon.Height)
+			path = append(path, input.Point{X: px, Y: py})
+		}
 		x2, y2 := action.NormToScreen(*act.EndX, *act.EndY, mon.X, mon.Y, mon.Width, mon.Height)
-		return backend.Drag(ctx, x1, y1, x2, y2, input.ButtonLeft, 250*time.Millisecond)
+		path = append(path, input.Point{X: x2, Y: y2})
+		path = buildMotionPath(path, act.Curve, mon)
+		return backend.DragPath(ctx, path, mouseButton(act.Button), motionDuration(act.DurationMs, action.DefaultDragMs))
+
+	case action.ActStroke:
+		path := make([]input.Point, 0, len(act.Points))
+		for _, p := range act.Points {
+			px, py := action.NormToScreen(p.X, p.Y, mon.X, mon.Y, mon.Width, mon.Height)
+			path = append(path, input.Point{X: px, Y: py})
+		}
+		path = buildMotionPath(path, act.Curve, mon)
+		return backend.DragPath(ctx, path, mouseButton(act.Button), motionDuration(act.DurationMs, action.DefaultStrokeMs))
 
 	case action.ActScroll:
 		px, py := action.NormToScreen(*act.X, *act.Y, mon.X, mon.Y, mon.Width, mon.Height)
@@ -451,6 +473,9 @@ func ExecuteAction(
 		return backend.Key(ctx, *act.Key)
 
 	case action.ActType:
+		if act.InputMode == "keys" {
+			return input.TypeTextKeys(ctx, backend, *act.Text)
+		}
 		return textInj.TypeText(ctx, *act.Text, win.WMClass)
 
 	case action.ActWait:
@@ -459,6 +484,49 @@ func ExecuteAction(
 	default:
 		return fmt.Errorf("cannot execute action type %q", act.Type)
 	}
+}
+
+func motionDuration(ms *int, def int) time.Duration {
+	d := def
+	if ms != nil {
+		d = *ms
+	}
+	if d < 0 {
+		d = 0
+	}
+	return time.Duration(d) * time.Millisecond
+}
+
+func mouseButton(name string) input.MouseButton {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "middle":
+		return input.ButtonMiddle
+	case "right":
+		return input.ButtonRight
+	default:
+		return input.ButtonLeft
+	}
+}
+
+func buildMotionPath(points []input.Point, curve string, mon x11.Monitor) []input.Point {
+	if strings.EqualFold(strings.TrimSpace(curve), "smooth") && len(points) >= 3 {
+		points = input.SmoothPath(points, 12)
+	}
+	if mon.Width > 0 && mon.Height > 0 {
+		for i := range points {
+			if points[i].X < mon.X {
+				points[i].X = mon.X
+			} else if maxX := mon.X + mon.Width - 1; points[i].X > maxX {
+				points[i].X = maxX
+			}
+			if points[i].Y < mon.Y {
+				points[i].Y = mon.Y
+			} else if maxY := mon.Y + mon.Height - 1; points[i].Y > maxY {
+				points[i].Y = maxY
+			}
+		}
+	}
+	return points
 }
 
 func (r *Runner) normalizedConfig() RunnerConfig {

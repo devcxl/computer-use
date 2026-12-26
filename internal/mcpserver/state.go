@@ -48,10 +48,25 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 		useGrid = *in.Grid
 	}
 
-	// Resolve optional centered zoom into crop_x/y/w/h before capturing.
-	cropX, cropY, cropW, cropH, err := s.resolveCropOrZoom(in, encW, encH)
+	windowScope, err := resolveStateWindowScope(in)
 	if err != nil {
 		return nil, nil, err
+	}
+	if windowScope && hasExplicitCropOrZoom(in) {
+		return nil, nil, fmt.Errorf("cannot combine scope=window/window_only with zoom_* or crop_*")
+	}
+	ocrMaxItems, err := resolveOCRMaxItems(in.OCRMaxItems)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var cropX, cropY, cropW, cropH *float64
+	if !windowScope {
+		// Resolve optional centered zoom into crop_x/y/w/h before capturing.
+		cropX, cropY, cropW, cropH, err = s.resolveCropOrZoom(in, encW, encH)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	hasCrop := cropX != nil || cropY != nil || cropW != nil || cropH != nil
 
@@ -60,6 +75,7 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 	if in.IncludeMarks != nil {
 		includeMarks = *in.IncludeMarks
 	}
+	wantWindowMarks := windowScope && (in.IncludeMarks == nil || *in.IncludeMarks)
 
 	// Run independent X11 queries concurrently (xgb.Conn is goroutine-safe).
 	var (
@@ -80,7 +96,7 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 		defer wg.Done()
 		win, winErr = s.deps.Env.ActiveWindow()
 	}()
-	if includeImg || includeOCR || includeMarks || includeUI {
+	if includeImg || includeOCR || includeMarks || wantWindowMarks || includeUI {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -97,6 +113,18 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 	}
 	if capErr != nil {
 		return nil, nil, fmt.Errorf("capture screen: %w", capErr)
+	}
+
+	if windowScope && frame != nil {
+		nx0, ny0, nx1, ny1, ok := normalizedWindowCrop(win, mon)
+		if !ok {
+			return nil, nil, fmt.Errorf("active window has no usable bounds for scope=window")
+		}
+		cropX, cropY, cropW, cropH = s.cropFromNormalized(nx0, ny0, nx1, ny1, encW, encH)
+		hasCrop = true
+		if in.IncludeMarks == nil {
+			includeMarks = true
+		}
 	}
 
 	payload := statePayload{
@@ -137,8 +165,12 @@ func (s *Server) handleState(ctx context.Context, _ *mcp.CallToolRequest, in Sta
 		if oerr != nil {
 			return nil, nil, oerr
 		}
-		payload.OCR = s.formatOCRItems(scan, mon, encW, encH)
+		entries := s.formatOCRItems(scan, mon, encW, encH)
+		out, total, truncated := truncateOCREntries(entries, ocrMaxItems)
+		payload.OCR = out
 		payload.OCRScope = scan.Scope
+		payload.OCRTotal = total
+		payload.OCRTruncated = truncated
 	}
 
 	var overlayMarks []x11.OverlayBadge

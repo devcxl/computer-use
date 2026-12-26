@@ -195,14 +195,16 @@ func (s *Server) serverInstructions() string {
 	}
 	ocrHint := ""
 	if s.deps.OCR != nil || s.deps.A11y != nil {
-		ocrHint = "(5) Semantic locating is enabled: prefer click_text, click_near (e.g. click switch/icon right of a label without zooming), wait_for_text, and wait_for_change inside desktop_sequence; pass include_ocr=true, include_marks=true (full-screen icon/button Set-of-Mark), or include_ui=true (switch/input state) on desktop_state. "
+		ocrHint = "(7) Semantic locating is enabled: prefer click_text, click_near (e.g. click switch/icon right of a label without zooming), wait_for_text, and wait_for_change inside desktop_sequence; pass include_ocr=true, include_marks=true (full-screen icon/button Set-of-Mark), or include_ui=true (switch/input state) on desktop_state. "
 	}
 	return fmt.Sprintf(
 		"Controls the local Linux X11 primary monitor (%dx%d). Coordinate scale: %s (%s). "+
 			"Efficiency rules: (1) Call desktop_state once at the start; do NOT call desktop_state again right after desktop_action or desktop_sequence because they already return the updated screenshot. "+
 			"(2) Prefer desktop_sequence to batch deterministic multi-step actions (use expect_change=true on critical submit/navigation steps so the sequence aborts safely if a click misses). "+
 			"(3) For unlabeled icons/switches next to labels, use click_near(anchor, direction, kind) directly; otherwise call desktop_state(zoom_x, zoom_y) or include_marks=true to get numbered Set-of-Mark badges and click via mark_id. If a click returns unchanged with nearby_targets, click the matching mark_id without zooming. "+
-			"(4) Use desktop_windows + activate to focus apps; transfer secrets via key ctrl+v rather than reading into context (use include_clipboard=true only when needed). If status=user_takeover, pause and let the user finish or re-observe. "+
+			"(4) To open an app, call desktop_apps to discover launchable .desktop entries, then use launch(app=id|name|wm_class) in desktop_action/desktop_sequence; it focuses an existing window or starts the app and waits for its window. Use desktop_windows + activate for existing windows. "+
+			"(5) For keyboard focus safety, pass window_id on type/key actions to require that exact active window (returns focus_mismatch instead of typing into the wrong app). type input_mode=keys sends individual key events for search-as-you-type inputs (ASCII only); default paste supports Unicode. Transfer secrets via key ctrl+v rather than reading into context (use include_clipboard=true only when needed). If status=user_takeover, pause and let the user finish or re-observe. "+
+			"(6) Pointer trajectories: use move(x,y,duration_ms) to glide the cursor, drag(x,y,end_x,end_y,points,duration_ms) to drag along waypoints, and stroke(points,duration_ms) to press-drag-release along a freehand path (e.g. canvas drawing); drag/stroke accept curve=linear|smooth. "+
 			"%s"+
 			"If emergency stop is triggered by the user, immediately stop all desktop actions and report to the user.",
 		mon.Width, mon.Height, s.cfg.CoordScale, coordHint, ocrHint,
@@ -242,12 +244,28 @@ func (s *Server) registerTools() {
 		},
 	}, s.handleWindows)
 
+	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+		Name: "desktop_apps",
+		Description: "List installed launchable desktop applications from XDG .desktop entries (id, name, wm_class, categories, running, window_id). " +
+			"Use this to discover app ids before launching instead of shell commands; then use desktop_action/desktop_sequence type=launch app=<id|name|wm_class>.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Desktop Apps",
+			ReadOnlyHint:    true,
+			IdempotentHint:  true,
+			DestructiveHint: &notDestructive,
+			OpenWorldHint:   &openWorld,
+		},
+	}, s.handleApps)
+
 	destructive := true
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name: "desktop_action",
 		Description: fmt.Sprintf(
-			"Execute one atomic X11 desktop action (click, double_click, right_click, drag, scroll, key, type, wait, activate, click_text, click_near, wait_for_text, wait_for_change), "+
+			"Execute one atomic X11 desktop action (click, double_click, right_click, move, drag, stroke, scroll, key, type, wait, activate, launch, click_text, click_near, wait_for_text, wait_for_change), "+
 				"wait for UI stability, and return verification outcome plus updated screenshot. "+
+				"Use launch(app=...) to open or focus an installed application (discover ids with desktop_apps); type input_mode=keys for search-as-you-type inputs; pass window_id on type/key to guard focus. "+
+				"Use drag(x,y,end_x,end_y[,points,curve,duration_ms]) or stroke(points[,curve,duration_ms,button]) for pointer trajectories and canvas drawing. "+
+				"Scroll dx/dy are wheel notches: 1 step ≈ 100px, use 1-3 for small scrolls (per-call clamped to ±10). "+
 				"For unlabeled switches/icons beside text, use click_near(anchor, direction, kind); for zoom/full-screen marks or unchanged nearby_targets, pass mark_id instead of x/y. "+
 				"For 2+ deterministic consecutive steps, prefer desktop_sequence. Coordinates use coord_scale=%q.",
 			s.cfg.CoordScale,
@@ -263,7 +281,7 @@ func (s *Server) registerTools() {
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name: "desktop_sequence",
 		Description: fmt.Sprintf(
-			"Execute a batch of 1..20 atomic X11 actions consecutively in ONE round-trip (click/mark_id, click_text, click_near, wait_for_text, wait_for_change, type, key, activate, scroll, drag, wait) "+
+			"Execute a batch of 1..20 atomic X11 actions consecutively in ONE round-trip (click/mark_id, click_text, click_near, wait_for_text, wait_for_change, type, key, activate, launch, scroll, move, drag, stroke, wait) "+
 				"with safety checks, optional per-step expect_change verification, physical mouse takeover detection, and ONE final screenshot at the end. "+
 				"Strongly preferred over multiple single desktop_action turns. Coordinates use coord_scale=%q.",
 			s.cfg.CoordScale,
@@ -362,6 +380,9 @@ func (s *Server) releaseExec() {
 func (s *Server) executeAction(ctx context.Context, act action.Action, mon x11.Monitor, win x11.WindowInfo) error {
 	if act.Type == action.ActActivate {
 		return s.activateWindow(act)
+	}
+	if act.Type == action.ActLaunch {
+		return s.launchApp(ctx, act)
 	}
 	return agent.ExecuteAction(ctx, s.deps.Backend, s.deps.Text, act, mon, win)
 }

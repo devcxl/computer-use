@@ -3,6 +3,7 @@ package action
 import (
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"strings"
 	"unicode/utf8"
@@ -17,7 +18,7 @@ type ActionType string
 // standalone run-mode loop (which has no semantic-locate pipeline).
 func (t ActionType) RunnerSupported() bool {
 	switch t {
-	case ActClick, ActDoubleClick, ActRightClick, ActDrag, ActScroll, ActKey, ActType, ActWait, ActDone, ActFail:
+	case ActClick, ActDoubleClick, ActRightClick, ActMove, ActDrag, ActStroke, ActScroll, ActKey, ActType, ActWait, ActDone, ActFail:
 		return true
 	default:
 		return false
@@ -28,12 +29,15 @@ const (
 	ActClick         ActionType = "click"
 	ActDoubleClick   ActionType = "double_click"
 	ActRightClick    ActionType = "right_click"
+	ActMove          ActionType = "move"
 	ActDrag          ActionType = "drag"
+	ActStroke        ActionType = "stroke"
 	ActScroll        ActionType = "scroll"
 	ActKey           ActionType = "key"
 	ActType          ActionType = "type"
 	ActWait          ActionType = "wait"
 	ActActivate      ActionType = "activate"
+	ActLaunch        ActionType = "launch"
 	ActClickText     ActionType = "click_text"
 	ActClickNear     ActionType = "click_near"
 	ActWaitForText   ActionType = "wait_for_text"
@@ -43,11 +47,25 @@ const (
 )
 
 const (
-	DefaultWaitMs        = 1000
-	MaxWaitMs            = 10000
-	DefaultWaitForTextMs = 5000
-	MaxWaitForTextMs     = 30000
+	DefaultWaitMs          = 1000
+	MaxWaitMs              = 10000
+	DefaultWaitForTextMs   = 5000
+	MaxWaitForTextMs       = 30000
+	DefaultMoveMs          = 200
+	DefaultDragMs          = 250
+	DefaultStrokeMs        = 400
+	MaxMotionMs            = 10000
+	MaxPathPoints          = 256
+	DefaultLaunchTimeoutMs = 8000
+	MaxLaunchTimeoutMs     = 30000
+	MaxLaunchArgs          = 32
 )
+
+// Point is a coordinate pair in the action's coordinate scale.
+type Point struct {
+	X float64 `json:"x" jsonschema:"X coordinate in coord_scale."`
+	Y float64 `json:"y" jsonschema:"Y coordinate in coord_scale."`
+}
 
 // CoordScale specifies the coordinate space produced by a VLM.
 type CoordScale string
@@ -65,6 +83,8 @@ type Action struct {
 	Y          *float64   `json:"y,omitempty"`
 	EndX       *float64   `json:"end_x,omitempty"`
 	EndY       *float64   `json:"end_y,omitempty"`
+	Points     []Point    `json:"points,omitempty"`
+	Curve      string     `json:"curve,omitempty"`
 	DX         *int       `json:"dx,omitempty"`
 	DY         *int       `json:"dy,omitempty"`
 	Text       *string    `json:"text,omitempty"`
@@ -72,6 +92,8 @@ type Action struct {
 	DurationMs *int       `json:"duration_ms,omitempty"`
 	WindowID   *uint32    `json:"window_id,omitempty"`
 	App        *string    `json:"app,omitempty"`
+	Args       []string   `json:"args,omitempty"`
+	InputMode  string     `json:"input_mode,omitempty"`
 	Anchor     *string    `json:"anchor,omitempty"`
 	Direction  string     `json:"direction,omitempty"`
 	Kind       string     `json:"kind,omitempty"`
@@ -195,6 +217,10 @@ func (a *Action) normalizeCoords(scale CoordScale, imgW, imgH int) error {
 				return err
 			}
 		}
+		for i := range a.Points {
+			a.Points[i].X /= 1000.0
+			a.Points[i].Y /= 1000.0
+		}
 	case ScalePixel:
 		if imgW <= 0 || imgH <= 0 {
 			return fmt.Errorf("pixel coord_scale requires positive image dimensions (%dx%d)", imgW, imgH)
@@ -209,6 +235,10 @@ func (a *Action) normalizeCoords(scale CoordScale, imgW, imgH int) error {
 				return err
 			}
 		}
+		for i := range a.Points {
+			a.Points[i].X /= float64(imgW)
+			a.Points[i].Y /= float64(imgH)
+		}
 	default:
 		return fmt.Errorf("unknown coord_scale %q", scale)
 	}
@@ -220,6 +250,12 @@ func (a *Action) normalizeCoords(scale CoordScale, imgW, imgH int) error {
 // action on semantic grounds; call Validate afterwards for that.
 func (a *Action) Normalize() error {
 	a.Type = ActionType(strings.ToLower(strings.TrimSpace(string(a.Type))))
+	switch a.Type {
+	case "draw", "path":
+		a.Type = ActStroke
+	case "hover", "mouse_move":
+		a.Type = ActMove
+	}
 	switch a.Type {
 	case ActKey:
 		if a.Key != nil && strings.TrimSpace(*a.Key) != "" {
@@ -233,6 +269,40 @@ func (a *Action) Normalize() error {
 		if a.DurationMs == nil {
 			d := DefaultWaitMs
 			a.DurationMs = &d
+		}
+	case ActMove:
+		if a.DurationMs == nil {
+			d := DefaultMoveMs
+			a.DurationMs = &d
+		}
+	case ActDrag:
+		if a.DurationMs == nil {
+			d := DefaultDragMs
+			a.DurationMs = &d
+		}
+		a.Button = strings.ToLower(strings.TrimSpace(a.Button))
+		if a.Button == "" {
+			a.Button = "left"
+		}
+		a.Curve = strings.ToLower(strings.TrimSpace(a.Curve))
+		if a.Curve == "" {
+			a.Curve = "linear"
+		}
+	case ActStroke:
+		if len(a.Points) == 0 && a.X != nil && a.Y != nil && a.EndX != nil && a.EndY != nil {
+			a.Points = []Point{{X: *a.X, Y: *a.Y}, {X: *a.EndX, Y: *a.EndY}}
+		}
+		if a.DurationMs == nil {
+			d := DefaultStrokeMs
+			a.DurationMs = &d
+		}
+		a.Button = strings.ToLower(strings.TrimSpace(a.Button))
+		if a.Button == "" {
+			a.Button = "left"
+		}
+		a.Curve = strings.ToLower(strings.TrimSpace(a.Curve))
+		if a.Curve == "" {
+			a.Curve = "linear"
 		}
 	case ActWaitForText, ActWaitForChange:
 		if a.TimeoutMs == nil {
@@ -249,6 +319,20 @@ func (a *Action) Normalize() error {
 		if a.App != nil {
 			trimmed := strings.TrimSpace(*a.App)
 			a.App = &trimmed
+		}
+	case ActLaunch:
+		if a.App != nil {
+			trimmed := strings.TrimSpace(*a.App)
+			a.App = &trimmed
+		}
+		if a.TimeoutMs == nil {
+			d := DefaultLaunchTimeoutMs
+			a.TimeoutMs = &d
+		}
+	case ActType:
+		a.InputMode = strings.ToLower(strings.TrimSpace(a.InputMode))
+		if a.InputMode == "" {
+			a.InputMode = "paste"
 		}
 	case ActClickText:
 		a.MatchMode = strings.ToLower(strings.TrimSpace(a.MatchMode))
@@ -280,15 +364,41 @@ func (a *Action) Normalize() error {
 // Validate performs read-only semantic validation of an Action. Call Normalize
 // first if the action may contain non-canonical enum spellings or missing defaults.
 func (a *Action) Validate() error {
+	checkPointValue := func(name string, x, y float64) error {
+		if math.IsNaN(x) || math.IsInf(x, 0) || math.IsNaN(y) || math.IsInf(y, 0) {
+			return fmt.Errorf("%s %s coordinates must be finite", a.Type, name)
+		}
+		if x < 0 || x > 1 || y < 0 || y > 1 {
+			return fmt.Errorf("%s %s coordinates out of bounds [0,1]: (%.4f, %.4f)", a.Type, name, x, y)
+		}
+		return nil
+	}
 	checkPoint := func(name string, x, y *float64) error {
 		if x == nil || y == nil {
 			return fmt.Errorf("%s requires %s coordinates", a.Type, name)
 		}
-		if math.IsNaN(*x) || math.IsInf(*x, 0) || math.IsNaN(*y) || math.IsInf(*y, 0) {
-			return fmt.Errorf("%s %s coordinates must be finite", a.Type, name)
+		return checkPointValue(name, *x, *y)
+	}
+	checkPoints := func(name string, pts []Point, minCount int) error {
+		if len(pts) < minCount {
+			return fmt.Errorf("%s requires at least %d %s points, got %d", a.Type, minCount, name, len(pts))
 		}
-		if *x < 0 || *x > 1 || *y < 0 || *y > 1 {
-			return fmt.Errorf("%s %s coordinates out of bounds [0,1]: (%.4f, %.4f)", a.Type, name, *x, *y)
+		if len(pts) > MaxPathPoints {
+			return fmt.Errorf("%s supports at most %d %s points, got %d", a.Type, MaxPathPoints, name, len(pts))
+		}
+		for i, p := range pts {
+			if err := checkPointValue(fmt.Sprintf("%s[%d]", name, i), p.X, p.Y); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	checkDuration := func(field string, v *int, maxVal int) error {
+		if v == nil {
+			return fmt.Errorf("%s requires %s", a.Type, field)
+		}
+		if *v <= 0 || *v > maxVal {
+			return fmt.Errorf("%s %s must be in (0, %d], got %d", a.Type, field, maxVal, *v)
 		}
 		return nil
 	}
@@ -319,11 +429,41 @@ func (a *Action) Validate() error {
 	case ActClick, ActDoubleClick, ActRightClick:
 		return checkPoint("target", a.X, a.Y)
 
+	case ActMove:
+		if err := checkPoint("target", a.X, a.Y); err != nil {
+			return err
+		}
+		return checkDuration("duration_ms", a.DurationMs, MaxMotionMs)
+
 	case ActDrag:
 		if err := checkPoint("start", a.X, a.Y); err != nil {
 			return err
 		}
-		return checkPoint("end", a.EndX, a.EndY)
+		if err := checkPoint("end", a.EndX, a.EndY); err != nil {
+			return err
+		}
+		if err := checkPoints("waypoint", a.Points, 0); err != nil {
+			return err
+		}
+		if err := checkDuration("duration_ms", a.DurationMs, MaxMotionMs); err != nil {
+			return err
+		}
+		if err := checkEnum("button", a.Button, "left", "middle", "right"); err != nil {
+			return err
+		}
+		return checkEnum("curve", a.Curve, "linear", "smooth")
+
+	case ActStroke:
+		if err := checkPoints("path", a.Points, 2); err != nil {
+			return err
+		}
+		if err := checkDuration("duration_ms", a.DurationMs, MaxMotionMs); err != nil {
+			return err
+		}
+		if err := checkEnum("button", a.Button, "left", "middle", "right"); err != nil {
+			return err
+		}
+		return checkEnum("curve", a.Curve, "linear", "smooth")
 
 	case ActScroll:
 		if err := checkPoint("target", a.X, a.Y); err != nil {
@@ -354,6 +494,16 @@ func (a *Action) Validate() error {
 		if a.Text == nil || *a.Text == "" {
 			return fmt.Errorf("type action requires non-empty text")
 		}
+		if err := checkEnum("input_mode", a.InputMode, "paste", "keys"); err != nil {
+			return err
+		}
+		if a.InputMode == "keys" {
+			for _, r := range *a.Text {
+				if _, err := input.KeyComboForChar(r); err != nil {
+					return err
+				}
+			}
+		}
 		return nil
 
 	case ActWait:
@@ -370,6 +520,21 @@ func (a *Action) Validate() error {
 		hasApp := a.App != nil && strings.TrimSpace(*a.App) != ""
 		if !hasWin && !hasApp {
 			return fmt.Errorf("activate action requires window_id or non-empty app")
+		}
+		return nil
+
+	case ActLaunch:
+		if a.App == nil || strings.TrimSpace(*a.App) == "" {
+			return fmt.Errorf("launch action requires non-empty app")
+		}
+		if a.TimeoutMs == nil {
+			return fmt.Errorf("launch requires timeout_ms")
+		}
+		if *a.TimeoutMs <= 0 || *a.TimeoutMs > MaxLaunchTimeoutMs {
+			return fmt.Errorf("launch timeout_ms must be in (0, %d], got %d", MaxLaunchTimeoutMs, *a.TimeoutMs)
+		}
+		if len(a.Args) > MaxLaunchArgs {
+			return fmt.Errorf("launch supports at most %d args, got %d", MaxLaunchArgs, len(a.Args))
 		}
 		return nil
 
@@ -468,6 +633,25 @@ func (a Action) Signature() string {
 	}
 	if a.EndX != nil && a.EndY != nil {
 		fmt.Fprintf(&b, "->%d,%d", int(math.Round(*a.EndX*1000)), int(math.Round(*a.EndY*1000)))
+	}
+	if len(a.Points) > 0 {
+		h := fnv.New32a()
+		for _, p := range a.Points {
+			fmt.Fprintf(h, "%.6f,%.6f;", p.X, p.Y)
+		}
+		fmt.Fprintf(&b, ":path=%d:%08x", len(a.Points), h.Sum32())
+	}
+	if a.Curve != "" && a.Curve != "linear" {
+		fmt.Fprintf(&b, ":curve=%s", a.Curve)
+	}
+	if a.Button != "" && a.Button != "left" {
+		fmt.Fprintf(&b, ":btn=%s", a.Button)
+	}
+	if a.InputMode != "" && a.InputMode != "paste" {
+		fmt.Fprintf(&b, ":input=%s", a.InputMode)
+	}
+	if len(a.Args) > 0 {
+		fmt.Fprintf(&b, ":args=%q", a.Args)
 	}
 	if a.DX != nil || a.DY != nil {
 		dx, dy := 0, 0

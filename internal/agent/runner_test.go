@@ -31,17 +31,36 @@ func (m *mockDesktop) ActiveWindow() (x11.WindowInfo, error) { return m.win, nil
 func (m *mockDesktop) CursorPos() (int, int, error)          { return m.cursorX, m.cursorY, nil }
 
 type mockInput struct {
-	onAction func()
-	scrolls  int
-	clicks   int
-	keys     []string
-	typed    []string
+	onAction     func()
+	scrolls      int
+	clicks       int
+	keys         []string
+	typed        []string
+	moves        [][2]int
+	moveDuration []time.Duration
+	paths        [][]input.Point
+	pathButtons  []input.MouseButton
+	pathDuration []time.Duration
 }
 
-func (m *mockInput) Move(ctx context.Context, x, y int) error                             { return nil }
+func (m *mockInput) Move(ctx context.Context, x, y int) error { return nil }
+func (m *mockInput) MoveTo(ctx context.Context, x, y int, d time.Duration) error {
+	m.moves = append(m.moves, [2]int{x, y})
+	m.moveDuration = append(m.moveDuration, d)
+	if m.onAction != nil {
+		m.onAction()
+	}
+	return nil
+}
 func (m *mockInput) MouseDown(ctx context.Context, x, y int, btn input.MouseButton) error { return nil }
 func (m *mockInput) MouseUp(ctx context.Context, x, y int, btn input.MouseButton) error   { return nil }
 func (m *mockInput) Drag(ctx context.Context, x1, y1, x2, y2 int, btn input.MouseButton, d time.Duration) error {
+	return m.DragPath(ctx, []input.Point{{X: x1, Y: y1}, {X: x2, Y: y2}}, btn, d)
+}
+func (m *mockInput) DragPath(ctx context.Context, points []input.Point, btn input.MouseButton, d time.Duration) error {
+	m.paths = append(m.paths, append([]input.Point(nil), points...))
+	m.pathButtons = append(m.pathButtons, btn)
+	m.pathDuration = append(m.pathDuration, d)
 	if m.onAction != nil {
 		m.onAction()
 	}

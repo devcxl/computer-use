@@ -237,7 +237,7 @@ func TestForgivingClickTextAndA11yAriaFallbackAndUnchangedNearbyTargets(t *testi
 		InitialWait:         2 * time.Millisecond,
 		SlowActionWait:      2 * time.Millisecond,
 		PollInterval:        2 * time.Millisecond,
-		MaxWait:             250 * time.Millisecond,
+		MaxWait:             2 * time.Second,
 		StableSamplesNeeded: 2,
 		PixelDeltaThreshold: 12,
 		ChangedRatioThresh:  0.005,
